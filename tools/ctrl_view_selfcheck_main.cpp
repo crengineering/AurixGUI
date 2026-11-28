@@ -1049,8 +1049,9 @@ int main(int argc, char **argv)
         r.altMode = 0;
         r.readBack(1);
         r.sample(2);
-        check("height: firmware reset (armed, no request) reported, with the need for a new request",
-              r.bannerVisibleWith("Height hold was ended by the firmware") && r.bannerVisibleWith("a new request is needed")
+        check("height: mode word 1 -> 0 without value 64 ever seen: refusal wording, not 'ended by the firmware'",
+              r.bannerVisibleWith("Height hold was not engaged (request refused or cleared by the firmware). The typed thrust "
+                                  "stays in force.") && !r.bannerVisibleWith("ended by the firmware")
               && r.hasText("CAL_ctrlAltMode): BY HAND"));
     }
     {
@@ -1111,6 +1112,8 @@ int main(int argc, char **argv)
         Rig r;                      // P3: engaged, then 64 disappears with 32 appearing and the mode word reading 0
         r.inHold();
         r.extraStatus = 0;
+        r.sample(2, 32);
+        check("P3: one sample without value 64 is not yet LOST", !r.bannerVisibleWith("LOST"));
         r.sample(2, 32);
         check("P3: 'Height hold LOST - the typed thrust is in force now: 11.8 N'",
               r.bannerVisibleWith("Height hold LOST - the typed thrust is in force now: 11.8 N"));
@@ -1181,6 +1184,41 @@ int main(int argc, char **argv)
               r.hasText("12.50 (latched)") && !r.hasText("14.00"));
     }
 
+    {
+        Rig r;                      // a 64 that flickers is not a lost hold; one that returns takes the notice back
+        r.inHold();
+        r.extraStatus = 0;
+        r.sample(2);
+        r.extraStatus = 64;
+        r.sample(2);
+        check("one sample without value 64, then 64 again: no LOST", !r.bannerVisibleWith("LOST"));
+        r.extraStatus = 0;
+        r.sample(2);
+        r.sample(2);
+        const bool up = r.bannerVisibleWith("LOST");
+        r.extraStatus = 64;
+        r.sample(2);
+        check("LOST posted after two samples, taken back when 64 returns", up && !r.bannerVisibleWith("LOST"));
+    }
+    {
+        Rig r;                      // stale stream, the firmware trips: read-backs go to 0 (mode, AltMode, thrust)
+        r.inHold();
+        wait(1800);
+        r.altMode = 0;
+        r.readBack(0, 0, 0, -1, 0.0);
+        check("stale + read-backs AltMode 0 / CAL_ctrlMode 0 / thrust 0: 'Controller is in SHADOW', never 'in force'",
+              r.bannerVisibleWith("Controller is in SHADOW - motors get nothing") && !r.hasText("typed thrust is in force")
+              && !r.hasText("stays in force"));
+        Rig q;                      // stale stream, only the height word returns to 0: no claim at all
+        q.inHold();
+        wait(1800);
+        q.altMode = 0;
+        q.readBack(1);
+        check("stale + only AltMode 0: no notice claims anything is in force",
+              !q.hasText("typed thrust is in force") && !q.bannerVisibleWith("stays in force")
+              && !q.bannerVisibleWith("ended by the firmware"));
+    }
+
     // 24. "Switch anyway": the value is taken at the click and the offer follows the state
     {
         Rig r;
@@ -1197,7 +1235,7 @@ int main(int argc, char **argv)
         Rig r;
         driftAbort(r);
         const bool offered = !r.button("Switch anyway")->isHidden();
-        wait(1700);                 // the stream stalls: the offer goes
+        wait(2100);                 // the stream stalls: the offer goes (the 500 ms stale timer refreshes it)
         check("switch anyway: cleared when the data goes stale", offered && r.button("Switch anyway")->isHidden());
     }
     {

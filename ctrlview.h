@@ -156,6 +156,9 @@ private:
     QElapsedTimer m_altOpClock;          // last operator-side write of the mode word (hand-over / Shadow)
     qint64 m_altReqPcMs = -1;            // PC time of the last height request (value 32 must be newer)
     qint64 m_refusedOnsetMs = -1;        // PC time the current value-32 flag was first seen
+    bool m_lostPending = false;          // first sample without value 64 seen; LOST needs a second one
+    bool m_lostShown = false;            // the LOST notice is up (cleared again if value 64 returns)
+    bool m_engagedSeen = false;          // value 64 was seen since the last request
     bool m_hoverLatchPending = false;    // refresh the latched hover from the next read-back after engagement
     CtrlHeightGate m_reqSnapshot;        // values at the click of that request, for the refusal text
     bool m_handoverForce = false;        // "switch anyway": no drift check

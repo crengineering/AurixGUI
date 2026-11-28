@@ -703,6 +703,7 @@ void CtrlView::setConnected(bool connected)
     m_altOpClock.invalidate();
     m_altReqPcMs = -1;
     m_refusedOnsetMs = -1;
+    m_lostPending = m_lostShown = m_engagedSeen = false;
     m_hoverLatchPending = false;
     m_handoverRound = 0;
     m_handoverForce = false;
@@ -958,6 +959,18 @@ void CtrlView::noteSample(const XcpClient::Measurements &m)
     if (m_thrHist.size() > 256)
         m_thrHist.remove(0, m_thrHist.size() - 256);
 
+    // Value 64 went away. Operator actions (hand-over, Shadow), a disarm, a trip and a dropped Drive have their
+    // own messages; anything else is a hold the firmware lost.
+    auto lostCondition = [&]() {
+        double sv = 0.0, tr = 0.0, md = 1.0;
+        const bool stillArmed = !dec(m_idxState, &sv) || int(sv) == kCtrlArmedState;
+        const bool trip = m_haveTrips && dec(m_idxTrips, &tr) && quint32(tr) > m_trips;
+        const bool driveDropped = dec(m_idxMode, &md) && md == 0.0;
+        const bool operatorAct = m_handover || m_altModeReq == 0 || m_shadowHeld
+                                 || (m_altOpClock.isValid() && m_altOpClock.elapsed() < 3000)
+                                 || (m_shadowClock.isValid() && m_shadowClock.elapsed() < 5000);
+        return stillArmed && !trip && !driveDropped && !operatorAct;
+    };
     double st = 0.0;
     if (dec(m_idxStatus, &st)) {
         const quint32 s = quint32(st);
@@ -972,6 +985,15 @@ void CtrlView::noteSample(const XcpClient::Measurements &m)
             m_hoverLatchPending = true;
             emit readBackRequested();
             m_altReqClock.invalidate();
+            m_engagedSeen = true;
+            m_lostPending = false;
+            if (m_lostShown) {          // a 64 that returns means the LOST was a glitch: take the notice back
+                m_lostShown = false;
+                if (m_notice.startsWith(QLatin1String("Height hold LOST"))) {
+                    m_notice.clear();
+                    m_banner->setVisible(false);
+                }
+            }
             if (m_altRefusalLbl) {
                 m_altRefusalLbl->setVisible(false);
                 m_altRefusalClose->setVisible(false);
@@ -979,19 +1001,14 @@ void CtrlView::noteSample(const XcpClient::Measurements &m)
         } else if (!engaged && m_heightEngaged) {
             m_hoverLatched = qQNaN();
             m_hoverLatchPending = false;
-            // Value 64 went away. Operator actions (hand-over, Shadow), a disarm, a trip and a dropped Drive have
-            // their own messages; anything else is a hold the firmware lost.
-            double sv = 0.0, tr = 0.0, md = 1.0;
-            const bool stillArmed = !dec(m_idxState, &sv) || int(sv) == kCtrlArmedState;
-            const bool trip = m_haveTrips && dec(m_idxTrips, &tr) && quint32(tr) > m_trips;
-            const bool driveDropped = dec(m_idxMode, &md) && md == 0.0;
-            const bool operatorAct = m_handover || m_altModeReq == 0 || m_shadowHeld
-                                     || (m_altOpClock.isValid() && m_altOpClock.elapsed() < 3000)
-                                     || (m_shadowClock.isValid() && m_shadowClock.elapsed() < 5000);
-            if (stillArmed && !trip && !driveDropped && !operatorAct)
-                postLost();
+            m_lostPending = lostCondition();     // the first sample without 64; the second one decides
         } else if (!engaged) {
             m_hoverLatched = qQNaN();
+            if (m_lostPending) {
+                m_lostPending = false;
+                if (lostCondition())             // two consecutive samples without 64 (it cannot come back by itself)
+                    postLost();
+            }
         }
         m_heightEngaged = engaged;
         m_heightFrozen = (s & kCtrlStHeightInvalid) != 0;
@@ -1165,14 +1182,31 @@ void CtrlView::onCharsRead(const QMap<QString, double> &values, bool fresh)
             if (m_prevAltMode == 1 && newAlt == 0 && !m_handover
                 && !(m_tripClock.isValid() && m_tripClock.elapsed() < 5000)
                 && !(m_shadowClock.isValid() && m_shadowClock.elapsed() < 5000)
-                && !(m_refusalClock.isValid() && m_refusalClock.elapsed() < 1000)   // a refusal's own 1 -> 0
-                && !(m_lostClock.isValid() && m_lostClock.elapsed() < 3000)) {      // 'LOST' was already said
-                setNotice(!armed()
-                              ? tr("Height hold ended: the vehicle left ARMED (now %1) and the firmware reset the height mode, "
-                                   "setpoint and thrust.").arg(motorStateName(m_state))
-                              : tr("Height hold was ended by the firmware (CAL_ctrlAltMode reads 0 again): check the controller "
-                                   "mode, the Motors tab's manual throttle and CtrlStatus. The typed thrust is in force now and a "
-                                   "new request is needed."));
+                && !(m_refusalClock.isValid() && m_refusalClock.elapsed() < 1500)   // a refusal's own 1 -> 0
+                && !(m_lostClock.isValid() && m_lostClock.elapsed() < 3000)         // 'LOST' was already said
+                && !m_lostPending) {
+                // A read-back that says the controller is in SHADOW (mode word 0, or thrust 0 together with
+                // AltMode 0) wins over everything else, stale or not. While the stream is stale no notice may claim
+                // that anything is "in force": the vehicle may be doing something else.
+                const QString kModeW = QStringLiteral("CAL_ctrlMode"), kThrW = QStringLiteral("CAL_ctrlThrustN");
+                const bool shadowNow = (m_cal.contains(kModeW) && m_cal.value(kModeW) == 0.0)
+                                       || (m_cal.contains(kThrW) && m_cal.value(kThrW) == 0.0);
+                const bool staleNow = m_connected && m_haveSample && isStale();
+                if (!armed())
+                    setNotice(tr("Height hold ended: the vehicle left ARMED (now %1) and the firmware reset the height mode, "
+                                 "setpoint and thrust.").arg(motorStateName(m_state)));
+                else if (shadowNow)
+                    setNotice(tr("Controller is in SHADOW - motors get nothing (CAL_ctrlMode / CAL_ctrlThrustN read back as 0; "
+                                 "height hold is cleared)."));
+                else if (staleNow)
+                    ;   // no live data: say nothing rather than something false
+                else if (!m_engagedSeen)
+                    setNotice(tr("Height hold was not engaged (request refused or cleared by the firmware). "
+                                 "The typed thrust stays in force."));
+                else
+                    setNotice(tr("Height hold was ended by the firmware (CAL_ctrlAltMode reads 0 again): check the controller "
+                                 "mode, the Motors tab's manual throttle and CtrlStatus. The typed thrust is in force now and a "
+                                 "new request is needed."));
                 m_altSpDirty = false;
             }
             m_prevAltMode = newAlt;
@@ -1848,7 +1882,7 @@ void CtrlView::updateAlt()
     // In height hold = engaged (value 64, DAQ truth) or the mode word reads 1 (requested, not confirmed).
     const bool inHold = avail && armed() && (engaged || (known && m_prevAltMode == 1));
     const bool dataStale = avail && m_connected && m_haveSample && isStale();
-    const bool refusalWindow = m_refusalClock.isValid() && m_refusalClock.elapsed() < 1000;
+    const bool refusalWindow = m_refusalClock.isValid() && m_refusalClock.elapsed() < 1500;
     if (dataStale)
         showAltStale();   // the read-outs follow every refresh, not only the 500 ms stale timer
 
@@ -2014,6 +2048,7 @@ void CtrlView::onAltHoldClicked()
     m_reqSnapshot = buildGate();
     m_altReqClock.restart();
     m_altReqPcMs = m_pcClock.elapsed();   // value 32 only counts if it appeared after this
+    m_engagedSeen = false;
     m_refusalPosted = false;
     m_notice.clear();
     m_banner->setVisible(false);
@@ -2059,6 +2094,7 @@ void CtrlView::postRefusal(bool fromSample)
 void CtrlView::postLost()
 {
     m_lostClock.restart();
+    m_lostShown = true;
     const double x = std::isfinite(m_thrFast) ? m_thrFast : m_cal.value(QStringLiteral("CAL_ctrlThrustN"), qQNaN());
     setNotice(tr("Height hold LOST - the typed thrust is in force now: %1 N (CtrlStatus value 64 went away without "
                  "an operator action; a new request is needed).")
