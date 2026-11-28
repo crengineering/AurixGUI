@@ -8,8 +8,9 @@
 // fixed-length records. The channel set is chosen at run time (the user picks
 // which measurements to log), so records carry an implicit "time" master
 // channel followed by the selected data channels. Samples are buffered in RAM
-// while logging and the complete file is written on save() - at 10 Hz this
-// stays tiny.
+// while logging and the complete file is written on save(). At 10 Hz this
+// stays tiny; at 100 Hz (fw 1.19.36) with 300 channels it is about 15 MB per
+// minute of RAM.
 class Mf4Writer
 {
 public:

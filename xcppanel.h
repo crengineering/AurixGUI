@@ -73,6 +73,8 @@ private slots:
     void onConnected(const QString &ident);
     void onDisconnected();
     void onMeasurements(const XcpClient::Measurements &m);
+    void showMeasurements(const XcpClient::Measurements &m);
+    void logMeasurements(const XcpClient::Measurements &m, bool show);
     void removePlotPane(PlotPane *pane);
     void onMemoryRead(quint32 address, const QByteArray &data);
     void onMemoryWritten(quint32 address);
@@ -304,6 +306,7 @@ private:
     QElapsedTimer   m_timeBase;         // running since connect (plot x-axis)
     qint64          m_logStartMs  = 0;
     qint64          m_lastDaqMs   = 0;  // DAQ stream watchdog
+    qint64          m_lastShowMs  = -1; // last display refresh (onMeasurements, SHOW_MS)
 };
 
 #endif // XCPPANEL_H

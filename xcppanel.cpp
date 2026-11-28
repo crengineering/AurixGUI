@@ -49,6 +49,11 @@ namespace {
 // Fixed addresses, see Measurements.h / Diagnostics.h in the firmware.
 constexpr quint32 XCP_DATA_ADDR = 0x70030000;
 constexpr int     POLL_MS       = 100;  // 10 Hz
+// Display refresh spacing. The board streams DAQ at 100 Hz from fw 1.19.36 (10 Hz
+// before): every sample goes into the MF4, but labels, tables, plots and views
+// are fed at most every SHOW_MS, i.e. about 10 Hz as before. 80 rather than 100
+// so that a 10 Hz stream with some jitter is still shown sample by sample.
+constexpr int     SHOW_MS       = 80;
 
 // Persistent parameter block Xcp_Nvm (firmware >= v1.6.0), strictly
 // separated from the RAM-only cal block. Only this block is stored in the
@@ -1381,6 +1386,7 @@ void XcpPanel::onConnected(const QString &ident)
     for (PlotPane *pane : m_plotPanes)
         pane->clearData();
     m_lastDaqMs = 0;
+    m_lastShowMs = -1;
     m_pollTimer->start();
     readCalibration();                          // populate the calibration tab
     // How many bytes to move comes from the A2L, not from a constant here: add
@@ -1392,7 +1398,7 @@ void XcpPanel::onConnected(const QString &ident)
 
 void XcpPanel::onDaqStarted()
 {
-    m_log->appendPlainText("[DAQ started - measurements arrive event-driven (100 ms)]");
+    m_log->appendPlainText("[DAQ started - measurements arrive event-driven (board rate: 10 ms from fw 1.19.36, 100 ms before)]");
 }
 
 void XcpPanel::onDaqFailed()
@@ -1417,14 +1423,32 @@ void XcpPanel::onDisconnected()
 
 void XcpPanel::onMeasurements(const XcpClient::Measurements &m)
 {
-    emit measurementsUpdated(m);   // permanent footer (core load / Ethernet)
-    updateSensorValues(m);         // A2L-driven Sensors tab
+    // Every sample is logged; the display is refreshed at most every SHOW_MS.
+    const qint64 rxMs = m_timeBase.elapsed();
+    const bool   show = m_lastShowMs < 0 || rxMs - m_lastShowMs >= SHOW_MS || rxMs < m_lastShowMs;
+    if (show)
+        m_lastShowMs = rxMs;
+
+    if (show) {
+        emit measurementsUpdated(m);   // permanent footer (core load / Ethernet)
+        updateSensorValues(m);         // A2L-driven Sensors tab
+    }
 
     if (!m.valid) {
-        m_log->appendPlainText("[Warning: magic word mismatch - firmware incompatible with this GUI?]");
+        if (show)
+            m_log->appendPlainText("[Warning: magic word mismatch - firmware incompatible with this GUI?]");
         return;
     }
 
+    m_lastDaqMs = rxMs;
+    if (show)
+        showMeasurements(m);
+    logMeasurements(m, show);
+}
+
+// Labels, tables, plots and the tab views: the display half of onMeasurements().
+void XcpPanel::showMeasurements(const XcpClient::Measurements &m)
+{
     m_versionLbl->setText(QString("%1.%2.%3")
                               .arg(m.verMajor).arg(m.verMinor).arg(m.verStep));
 
@@ -1469,9 +1493,8 @@ void XcpPanel::onMeasurements(const XcpClient::Measurements &m)
 
     updateDiagTable(m);
 
-    // plot + logging feed
+    // plot feed
     const double t = double(m_timeBase.elapsed()) / 1000.0;
-    m_lastDaqMs = m_timeBase.elapsed();
     for (PlotPane *pane : m_plotPanes)
         pane->append(t, m.blockBase, m.blockRaw, m.baroPresent, m.imuPresent);
     if (m_attitudeView)
@@ -1482,6 +1505,11 @@ void XcpPanel::onMeasurements(const XcpClient::Measurements &m)
         m_motorView->feedSample(m);
     if (m_ctrlView)
         m_ctrlView->feedSample(m);
+}
+
+// Runs for every DAQ sample: DISARM confirmation and the MF4 row.
+void XcpPanel::logMeasurements(const XcpClient::Measurements &m, bool show)
+{
     if (m_disarmPending) {
         for (const A2lMeas &me : m_meas) {
             if (me.name != QLatin1String("EscMotorState"))
@@ -1520,7 +1548,8 @@ void XcpPanel::onMeasurements(const XcpClient::Measurements &m)
                               ? m_ctrlLast.value(c.name, qQNaN()) : qQNaN());
         }
         m_mf4.append(double(m_timeBase.elapsed() - m_logStartMs) / 1000.0, values);
-        updateLogStatus();
+        if (show)
+            updateLogStatus();
     }
 }
 
