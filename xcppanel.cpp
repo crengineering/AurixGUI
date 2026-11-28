@@ -99,7 +99,7 @@ const QVector<DiagRow> DIAG_FALLBACK_ROWS = {
     {8,  "VEXT undervoltage (5 V board)"},
     {9,  "VEXT overvoltage (5 V board)"},
     {10, "Temperature sensors implausible (DTS/DTSC delta)"},
-    {11, "UART link disconnected (no heartbeat from PC)"},
+    {11, "UART link disconnected (no heartbeat from PC; firmware before 1.19.37 only)"},
     {12, "NVM fault (DFLASH corrupt or save failed)"},
     {31, "Calibration block invalid - defaults reloaded"},
 };
