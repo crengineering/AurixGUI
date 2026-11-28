@@ -9,7 +9,8 @@
 // - every block: char id[4] ("##XX"), u32 reserved, u64 length, u64 link_count,
 //   then link_count u64 links, then block data. All blocks 8-byte aligned.
 // - this file: ID, HD, FH, DG, CG, N x CN, TX (names/units), DT (records).
-// - record layout: time (double, 8 B) then each channel (float or uint32, 4 B).
+// - record layout: time (double, 8 B) then each channel (float or uint32, 4 B;
+//   float64, 8 B for channels with isDouble).
 
 namespace {
 
@@ -75,16 +76,21 @@ bool Mf4Writer::save(const QString &path, QString *errorOut) const
 {
     const int    N          = m_channels.size();
     const int    numCh      = N + 1;                 // + time master
-    const qint64 recordSize = 8 + qint64(N) * 4;
+    auto chBytes = [this](int i) { return m_channels[i].isDouble ? 8 : 4; };
+    qint64 recordSize = 8;
+    for (int i = 0; i < N; ++i)
+        recordSize += chBytes(i);
 
     // ---- build the channel descriptor list (master first) ----
     QVector<Desc> ch;
     ch.append({ QByteArray("time"), QByteArray("s"), 2, 1, 4, 0, 64 });
+    quint32 byteOff = 8;
     for (int i = 0; i < N; ++i) {
         ch.append({ m_channels[i].name.toUtf8(),
                     m_channels[i].unit.toUtf8(),
-                    0, 0, quint8(m_channels[i].isFloat ? 4 : 0),
-                    quint32(8 + i * 4), 32 });
+                    0, 0, quint8(m_channels[i].isFloat || m_channels[i].isDouble ? 4 : 0),
+                    byteOff, quint32(chBytes(i) * 8) });
+        byteOff += quint32(chBytes(i));
     }
 
     // ---- compute the layout ----
@@ -195,10 +201,15 @@ bool Mf4Writer::save(const QString &path, QString *errorOut) const
         s.setFloatingPointPrecision(QDataStream::SinglePrecision);
         const QVector<double> &row = m_rows[r];
         for (int i = 0; i < N; ++i) {
-            if (m_channels[i].isFloat)
+            if (m_channels[i].isDouble) {
+                s.setFloatingPointPrecision(QDataStream::DoublePrecision);
+                s << row[i];
+                s.setFloatingPointPrecision(QDataStream::SinglePrecision);
+            } else if (m_channels[i].isFloat) {
                 s << float(row[i]);
-            else
+            } else {
                 s << quint32(row[i]);
+            }
         }
     }
 
@@ -209,7 +220,11 @@ bool Mf4Writer::save(const QString &path, QString *errorOut) const
             *errorOut = f.errorString();
         return false;
     }
-    f.write(buf);
+    if (f.write(buf) != buf.size()) {
+        if (errorOut)
+            *errorOut = f.errorString();
+        return false;
+    }
     f.close();
     return true;
 }

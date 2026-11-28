@@ -3,6 +3,7 @@
 
 #include <QWidget>
 #include <QElapsedTimer>
+#include <QFutureWatcher>
 #include <QMap>
 #include <QQueue>
 #include "motorproto.h"
@@ -13,6 +14,7 @@
 #include "mf4writer.h"
 #include "a2lmodel.h"
 #include "diagmath.h"
+#include "daqmath.h"
 #include <QJsonObject>
 
 class QLineEdit;
@@ -41,6 +43,7 @@ class XcpPanel : public QWidget
 
 public:
     explicit XcpPanel(QWidget *parent = nullptr);
+    ~XcpPanel() override;                // waits for a running MF4 save
 
 public slots:
     // Driven by SystemFooter's ARM/DISARM buttons. Both resolve CAL_motorCmd
@@ -93,6 +96,7 @@ private slots:
     void startLogging();
     void stopLogging();
     void saveLogging();
+    void onSaveFinished();
 
 private:
     QWidget *buildLiveTab();
@@ -109,6 +113,10 @@ private:
     QVector<XcpClient::Block> measurementBlocks() const;
     void     updateDiagTable(const XcpClient::Measurements &m);
     void     updateLogStatus();
+    void     updateLogButtons(bool connected);
+    void     trackDaqTick(quint32 tick, qint64 nowMs);
+    void     flushGapLog(qint64 nowMs, bool force);
+    QString  gapSummary() const;
     bool     chooseLogChannels(QVector<int> *out);   // pre-log channel picker
 
     void     updateDiagLamp();
@@ -307,6 +315,20 @@ private:
     qint64          m_logStartMs  = 0;
     qint64          m_lastDaqMs   = 0;  // DAQ stream watchdog
     qint64          m_lastShowMs  = -1; // last display refresh (onMeasurements, SHOW_MS)
+    qint64          m_lastWarnMs  = -1; // last "magic word mismatch" line (invalid samples)
+
+    // DAQ stream health from consecutive NavTickMs values (daqmath.h)
+    int                 m_navTickIdx = -1;      // NavTickMs in m_meas, -1 = not in this A2L
+    DaqGapDetector      m_gapDet;               // reset on connect, counts reset when logging starts
+    DaqLogClock         m_logClock;             // MF4 master time from the tick
+    qint64              m_gapLogMs   = -1;      // last gap line in the log window (rate limit)
+    int                 m_gapPendGaps = 0, m_gapPendMissing = 0, m_gapPendDups = 0;
+    quint32             m_gapLastStep = 0;
+
+    // MF4 save runs on a worker thread on a shared copy of the samples
+    bool                    m_saving = false;
+    QString                 m_savePath;
+    QFutureWatcher<QString> m_saveWatcher;      // result: empty = saved, else the error text
 };
 
 #endif // XCPPANEL_H

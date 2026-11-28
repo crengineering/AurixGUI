@@ -1,3 +1,4 @@
+#include <QVariant>
 #include "xcpclient.h"
 
 #include <QTimer>
@@ -82,6 +83,15 @@ void XcpClient::connectToSlave(const QString &host, quint16 port)
         emit errorOccurred(QString("Ungueltige IP-Adresse: %1").arg(host));
         return;
     }
+
+    // 1 MiB receive buffer (the OS default is far smaller): at 100 Hz DAQ a short
+    // GUI stall must not drop datagrams. Bound explicitly because the option
+    // only takes effect on an open socket (otherwise it is bound implicitly
+    // on the first send anyway).
+    if (m_socket->state() == QAbstractSocket::UnconnectedState)
+        m_socket->bind(m_host.protocol() == QAbstractSocket::IPv6Protocol
+                           ? QHostAddress::AnyIPv6 : QHostAddress::AnyIPv4, 0);
+    m_socket->setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption, QVariant(1 << 20));
 
     QByteArray cmd(2, '\0');
     cmd[0] = char(CMD_CONNECT);

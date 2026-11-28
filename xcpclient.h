@@ -124,7 +124,7 @@ public:
     // Drop queued (not in-flight) writes to these addresses.
     void purgeWrites(const QSet<quint32> &addresses);
 
-    // Configure and start the DAQ list (event channel 0, 100 ms on the board).
+    // Configure and start the DAQ list (event channel 0; the board streams at 10 ms from fw 1.19.36, 100 ms before).
     // The block exceeds the 63-byte MAX_DTO, so it is split across
     // ceil(blockSize / 63) ODTs of consecutive bytes; ODT i covers
     // [i*63, i*63+len). Measurements then arrive event-driven via

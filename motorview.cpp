@@ -23,7 +23,7 @@
 
 namespace {
 
-constexpr int kStaleMs = 1500;   // DAQ runs at 100 ms; >1.5 s without a sample = stale
+constexpr int kStaleMs = 1500;   // DAQ runs at 10 ms (fw >= 1.19.36) or 100 ms; >1.5 s without a sample = stale
 
 const QColor kColLive(46, 158, 62);
 const QColor kColGrey(127, 140, 141);

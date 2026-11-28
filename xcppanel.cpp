@@ -14,6 +14,7 @@
 #include <QCheckBox>
 #include <QDateTime>
 #include <QFileDialog>
+#include <QtConcurrent/QtConcurrentRun>
 #include <QLineEdit>
 #include <QSpinBox>
 #include <QPushButton>
@@ -198,6 +199,7 @@ XcpPanel::XcpPanel(QWidget *parent)
     : QWidget(parent)
 {
     m_client = new XcpClient(this);
+    connect(&m_saveWatcher, &QFutureWatcher<QString>::finished, this, &XcpPanel::onSaveFinished);
 
     // ---- Connection row (shared above the sub-tabs) ----
     m_hostEdit = new QLineEdit("192.168.0.10");
@@ -830,9 +832,13 @@ void XcpPanel::loadA2l(const QString &path, bool remember)
     // plots keep their own per-pane selection; this list only drives the MF4
     // channel picker.
     m_signalIdx.clear();
-    for (int i = 0; i < m_meas.size(); ++i)
+    m_navTickIdx = -1;
+    for (int i = 0; i < m_meas.size(); ++i) {
         if (!m_meas[i].isBitMask)
             m_signalIdx.append(i);
+        if (m_meas[i].name == QLatin1String("NavTickMs"))
+            m_navTickIdx = i;           // log time base + lost-sample detection
+    }
 
     rebuildCalTable();
     rebuildNvmTable();
@@ -1387,6 +1393,10 @@ void XcpPanel::onConnected(const QString &ident)
         pane->clearData();
     m_lastDaqMs = 0;
     m_lastShowMs = -1;
+    m_lastWarnMs = -1;
+    m_gapDet.reset();                           // nominal step is learned per session
+    m_gapPendGaps = m_gapPendMissing = m_gapPendDups = 0;
+    m_gapLogMs = -1;
     m_pollTimer->start();
     readCalibration();                          // populate the calibration tab
     // How many bytes to move comes from the A2L, not from a constant here: add
@@ -1423,21 +1433,25 @@ void XcpPanel::onDisconnected()
 
 void XcpPanel::onMeasurements(const XcpClient::Measurements &m)
 {
-    // Every sample is logged; the display is refreshed at most every SHOW_MS.
+    // Every valid sample is logged; the display is refreshed at most every SHOW_MS
+    // (daqDue, tested in daq_selfcheck). An invalid sample is never logged and
+    // does not use the display slot, so it cannot starve the display; it only
+    // refreshes footer / Sensors tab and the warning line, at most once per second.
     const qint64 rxMs = m_timeBase.elapsed();
-    const bool   show = m_lastShowMs < 0 || rxMs - m_lastShowMs >= SHOW_MS || rxMs < m_lastShowMs;
-    if (show)
-        m_lastShowMs = rxMs;
-
+    if (!m.valid) {
+        if (daqDue(m_lastWarnMs, rxMs, 1000)) {
+            m_lastWarnMs = rxMs;
+            emit measurementsUpdated(m);
+            updateSensorValues(m);
+            m_log->appendPlainText("[Warning: magic word mismatch - firmware incompatible with this GUI?]");
+        }
+        return;
+    }
+    const bool show = daqDue(m_lastShowMs, rxMs, SHOW_MS);
     if (show) {
+        m_lastShowMs = rxMs;
         emit measurementsUpdated(m);   // permanent footer (core load / Ethernet)
         updateSensorValues(m);         // A2L-driven Sensors tab
-    }
-
-    if (!m.valid) {
-        if (show)
-            m_log->appendPlainText("[Warning: magic word mismatch - firmware incompatible with this GUI?]");
-        return;
     }
 
     m_lastDaqMs = rxMs;
@@ -1507,9 +1521,24 @@ void XcpPanel::showMeasurements(const XcpClient::Measurements &m)
         m_ctrlView->feedSample(m);
 }
 
-// Runs for every DAQ sample: DISARM confirmation and the MF4 row.
+// Runs for every valid DAQ sample: gap detection on NavTickMs, DISARM
+// confirmation and the MF4 row.
 void XcpPanel::logMeasurements(const XcpClient::Measurements &m, bool show)
 {
+    const qint64 nowMs = m_timeBase.elapsed();
+    bool    haveTick = false;
+    quint32 tick     = 0;
+    if (m_navTickIdx >= 0 && m_navTickIdx < m_meas.size()) {
+        double v = 0.0;
+        if (A2lModel::decodeFrom(m.blockBase, m.blockRaw, m_meas[m_navTickIdx], &v)
+            && std::isfinite(v) && v >= 0.0 && v <= 4294967295.0) {
+            tick     = quint32(v);
+            haveTick = true;
+        }
+    }
+    if (haveTick)
+        trackDaqTick(tick, nowMs);
+
     if (m_disarmPending) {
         for (const A2lMeas &me : m_meas) {
             if (me.name != QLatin1String("EscMotorState"))
@@ -1538,7 +1567,6 @@ void XcpPanel::logMeasurements(const XcpClient::Measurements &m, bool show)
         }
         for (const QString &n : m_logMotorChars)
             values.append(double(m_motorLast.value(n, 0u)));
-        const qint64 nowMs = m_timeBase.elapsed();
         for (int i = 0; i < m_logTunChars.size(); ++i)
             values.append(m_logTunMs[i] >= 0 && nowMs - m_logTunMs[i] <= 1000 ? m_logTunVal[i] : qQNaN());
         // CAL_ctrl* read-back (2 Hz poll): held between reads, NaN once older than 3 s or never read
@@ -1547,7 +1575,9 @@ void XcpPanel::logMeasurements(const XcpClient::Measurements &m, bool show)
             values.append(ms != m_ctrlLastMs.constEnd() && nowMs - ms.value() <= 3000
                               ? m_ctrlLast.value(c.name, qQNaN()) : qQNaN());
         }
-        m_mf4.append(double(m_timeBase.elapsed() - m_logStartMs) / 1000.0, values);
+        // PC receive time as an extra channel (last), master time from the board tick
+        values.append(double(nowMs - m_logStartMs) / 1000.0);
+        m_mf4.append(m_logClock.feed(haveTick, tick, nowMs), values);
         if (show)
             updateLogStatus();
     }
@@ -1611,6 +1641,9 @@ bool XcpPanel::chooseLogChannels(QVector<int> *out)
 
 void XcpPanel::startLogging()
 {
+    if (m_saving)
+        return;                         // the buffer is being written
+
     QVector<int> sel;
     if (!chooseLogChannels(&sel)) {
         m_log->appendPlainText("[Logging not started - cancelled or no channels selected]");
@@ -1690,14 +1723,20 @@ void XcpPanel::startLogging()
             m_logCtrlChars.append(c);
             cfg.append({c.name, c.unit, true});
         }
+    // Receive time of every row (s since logging started), float64: the master
+    // time is the board tick when the A2L has NavTickMs (see DaqLogClock), this
+    // keeps the PC view of the same rows.
+    cfg.append({QStringLiteral("GuiRxTime"), QStringLiteral("s"), true, true});
     m_mf4.begin(cfg);
 
     m_logStartMs = m_timeBase.elapsed();
+    m_logClock.reset();
+    m_gapDet.resetCounts();
     m_logging    = true;
-    m_logStartBtn->setEnabled(false);
-    m_logStopBtn->setEnabled(true);
-    m_logSaveBtn->setEnabled(false);
-    m_log->appendPlainText(QString("[Logging started - %1 channels]").arg(sel.size()));
+    updateLogButtons(m_client->isConnected());
+    m_log->appendPlainText(m_navTickIdx >= 0
+        ? QString("[Logging started - %1 channels, time base: board tick NavTickMs]").arg(sel.size())
+        : QString("[Logging started - %1 channels, time base: PC receive time (no NavTickMs in this A2L)]").arg(sel.size()));
     updateLogStatus();
 }
 
@@ -1706,10 +1745,9 @@ void XcpPanel::stopLogging()
     m_logging = false;
     if (m_logTunTimer)
         m_logTunTimer->stop();
-    m_logStartBtn->setEnabled(m_client->isConnected());
-    m_logStopBtn->setEnabled(false);
-    m_logSaveBtn->setEnabled(m_mf4.count() > 0);
-    m_log->appendPlainText(QString("[Logging stopped: %1 samples]").arg(m_mf4.count()));
+    updateLogButtons(m_client->isConnected());
+    flushGapLog(m_timeBase.elapsed(), true);
+    m_log->appendPlainText(QString("[Logging stopped: %1 samples; %2]").arg(m_mf4.count()).arg(gapSummary()));
     updateLogStatus();
 }
 
@@ -1722,20 +1760,106 @@ void XcpPanel::saveLogging()
     if (path.isEmpty())
         return;
 
-    QString err;
-    if (m_mf4.save(path, &err))
-        m_log->appendPlainText("[MF4 saved: " + path + "]");
+    // Build + write on a worker thread: for a long log this takes seconds, and the
+    // GUI thread must keep the XCP keep-alive going (the board drops the link
+    // after 500 ms). The copy of the writer shares the sample buffers (O(1));
+    // Start and Save stay disabled until it is done, so nothing touches the data.
+    m_saving   = true;
+    m_savePath = path;
+    updateLogButtons(m_client->isConnected());
+    m_log->appendPlainText(QString("[MF4 saving: %1 samples to %2 ...]").arg(m_mf4.count()).arg(path));
+    const Mf4Writer snapshot = m_mf4;
+    m_saveWatcher.setFuture(QtConcurrent::run([snapshot, path]() {
+        QString err;
+        if (snapshot.save(path, &err))
+            return QString();
+        return err.isEmpty() ? QStringLiteral("unknown write error") : err;
+    }));
+    updateLogStatus();
+}
+
+void XcpPanel::onSaveFinished()
+{
+    const QString err = m_saveWatcher.result();
+    m_saving = false;
+    if (err.isEmpty())
+        m_log->appendPlainText("[MF4 saved: " + m_savePath + "]");
     else
-        m_log->appendPlainText("[MF4 save failed: " + err + "]");
+        m_log->appendPlainText("[MF4 save failed: " + err + " (" + m_savePath
+                               + ") - the log is still in memory, press Save to try another location]");
+    updateLogButtons(m_client->isConnected());
+    updateLogStatus();
+}
+
+XcpPanel::~XcpPanel()
+{
+    // Closing during a save: let the file finish rather than leave a truncated one.
+    if (m_saveWatcher.isRunning())
+        m_saveWatcher.waitForFinished();
+}
+
+void XcpPanel::updateLogButtons(bool connected)
+{
+    m_logStartBtn->setEnabled(connected && !m_logging && !m_saving);
+    m_logStopBtn->setEnabled(connected && m_logging);
+    m_logSaveBtn->setEnabled(!m_logging && !m_saving && m_mf4.count() > 0);
+}
+
+// Counters since logging started (or since the connect when not logging).
+QString XcpPanel::gapSummary() const
+{
+    if (m_navTickIdx < 0)
+        return QStringLiteral("no NavTickMs in this A2L, lost samples not detected");
+    return QString("gaps %1 (%2 samples missing), duplicates %3")
+        .arg(m_gapDet.gaps()).arg(m_gapDet.missing()).arg(m_gapDet.dups());
+}
+
+// Feeds the gap detector with this sample's NavTickMs (every DAQ sample, logging or not).
+void XcpPanel::trackDaqTick(quint32 tick, qint64 nowMs)
+{
+    const DaqGapDetector::Result r = m_gapDet.feed(tick);
+    switch (r.kind) {
+    case DaqGapDetector::Kind::Gap:
+        ++m_gapPendGaps;
+        m_gapPendMissing += r.missing;
+        m_gapLastStep = r.step;
+        break;
+    case DaqGapDetector::Kind::Duplicate:
+        ++m_gapPendDups;
+        break;
+    case DaqGapDetector::Kind::Restart:
+        m_log->appendPlainText("[DAQ: NavTickMs went backwards - board restarted?]");
+        break;
+    case DaqGapDetector::Kind::None:
+        break;
+    }
+    flushGapLog(nowMs, false);
+}
+
+// One line per 2 s at most, however many samples were lost in between.
+void XcpPanel::flushGapLog(qint64 nowMs, bool force)
+{
+    if (m_gapPendGaps == 0 && m_gapPendDups == 0)
+        return;
+    if (!force && !daqDue(m_gapLogMs, nowMs, 2000))
+        return;
+    m_log->appendPlainText(QString("[DAQ: %1 gap(s), %2 sample(s) missing, %3 duplicate(s) (last step %4 ms, nominal %5 ms) - UDP loss or the GUI was stalled]")
+                               .arg(m_gapPendGaps).arg(m_gapPendMissing).arg(m_gapPendDups)
+                               .arg(m_gapLastStep).arg(m_gapDet.nominal()));
+    m_gapPendGaps = m_gapPendMissing = m_gapPendDups = 0;
+    m_gapLogMs = nowMs;
 }
 
 void XcpPanel::updateLogStatus()
 {
     if (m_logging) {
         const double secs = double(m_timeBase.elapsed() - m_logStartMs) / 1000.0;
-        m_logStatus->setText(QString("Recording: %1 samples (%2 s)")
+        m_logStatus->setText(QString("Recording: %1 samples (%2 s) - %3")
                                  .arg(m_mf4.count())
-                                 .arg(secs, 0, 'f', 1));
+                                 .arg(secs, 0, 'f', 1)
+                                 .arg(gapSummary()));
+    } else if (m_saving) {
+        m_logStatus->setText(QString("Saving %1 samples ...").arg(m_mf4.count()));
     } else if (m_mf4.count() > 0) {
         m_logStatus->setText(QString("Log ready to save: %1 samples")
                                  .arg(m_mf4.count()));
@@ -2435,6 +2559,7 @@ void XcpPanel::onError(const QString &message)
 
 void XcpPanel::pollTick()
 {
+    flushGapLog(m_timeBase.elapsed(), false);   // a pending gap line is never held back for long
     if (m_client->daqActive()) {
         // DAQ streams by itself; the timer only watches for silence
         if (m_lastDaqMs > 0 && m_timeBase.elapsed() - m_lastDaqMs > 1500) {
@@ -2527,9 +2652,7 @@ void XcpPanel::setConnectedState(bool connected)
 
     if (!connected && m_logging)
         stopLogging();
-    m_logStartBtn->setEnabled(connected && !m_logging);
-    m_logStopBtn->setEnabled(connected && m_logging);
-    m_logSaveBtn->setEnabled(!m_logging && m_mf4.count() > 0);
+    updateLogButtons(connected);
 
     if (!connected) {
         m_versionLbl->setText("-");
