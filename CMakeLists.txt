@@ -214,6 +214,7 @@ add_executable(ctrl_view_selfcheck EXCLUDE_FROM_ALL
     a2lmodel.h
 )
 target_include_directories(ctrl_view_selfcheck PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(ctrl_view_selfcheck PRIVATE AURIXGUI_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(ctrl_view_selfcheck PRIVATE Qt6::Widgets Qt6::Network)
 add_test(NAME ctrl_view_selfcheck COMMAND ctrl_view_selfcheck)
 

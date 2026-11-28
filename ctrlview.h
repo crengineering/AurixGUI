@@ -8,6 +8,7 @@
 #include <QElapsedTimer>
 #include <QTimer>
 #include "a2lmodel.h"
+#include "ctrlmath.h"
 #include "xcpclient.h"
 
 class QLabel;
@@ -102,7 +103,12 @@ private:
     void abortHandover(const QString &why);
     bool heightEngaged() const;             // CtrlStatus value 64 in a live sample (DAQ truth)
     bool heightInForce() const;             // requested (mode 1 read back) or engaged
-    QString notEngagedReason() const;       // why mode 1 is selected but value 64 is not set
+    CtrlHeightGate buildGate() const;       // the engage interlock's inputs right now
+    void postRefusal(bool fromSample);      // a request was refused: say why, until dismissed or replaced
+    void onAltForceClicked();
+    void startHandover(double hv, bool force);
+    void abortHandoverWithOffer(const QString &why, double offer);
+    int  fastAgeMs() const;                 // age of the newest per-sample update (-1 = none)
     bool checkHandoverAlive();              // ends the hand-over silently when ARMED / Drive is gone
     void endHandover();
     int  thrustAgeMs() const;               // age of the newest CtrlThrustCmd sample (-1 = none)
@@ -131,10 +137,25 @@ private:
     double m_thrCmd = qQNaN(), m_posDown = qQNaN(), m_velDown = qQNaN();
     int  m_vertOk = -1;
     bool m_heightFrozen = false; // CtrlStatus value 16
-    bool m_heightSelNot = false; // CtrlStatus value 32: selected, not engaged
     bool m_heightEngaged = false;// CtrlStatus value 64: engaged
+    bool m_prevRefused = false;  // CtrlStatus value 32 (request refused) in the previous per-sample update
     double m_thrFast = qQNaN();  // newest CtrlThrustCmd of any valid sample (per-sample path)
-    QElapsedTimer m_thrFastClock;// receive time of that sample
+    double m_rollFast = qQNaN(), m_pitchFast = qQNaN(), m_velFast = qQNaN();   // AttRoll / AttPitch [deg], NavVelDown [m/s]
+    QElapsedTimer m_thrFastClock;// PC receive time of that sample (restarted only by NEW board samples)
+    QElapsedTimer m_pcClock;     // fallback time base of the history when the A2L has no NavTickMs
+    QVector<CtrlTimedValue> m_thrHist;   // per-sample CtrlThrustCmd (board tick, else PC ms) for the hand-over mean
+    int  m_idxTick = -1;
+    quint32 m_lastTick = 0;
+    bool m_haveTick = false;
+    double m_hoverLatched = qQNaN();     // CAL_ctrlHoverN in force when value 64 first appeared
+    QElapsedTimer m_altReqClock;         // time of the last height request (valid until engaged / refused)
+    bool m_refusalPosted = false;
+    CtrlHeightGate m_reqSnapshot;        // values at the click of that request, for the refusal text
+    bool m_handoverForce = false;        // "switch anyway": no drift check
+    double m_forceThr = qQNaN();         // the offered "switch anyway" value (NaN = no offer)
+    QTimer m_forceTimer;
+    bool m_shadowHeld = false;           // Shadow was clicked while height hold was requested / engaged
+    QElapsedTimer m_shadowClock;
     int    m_handoverRound = 0;  // thrust writes done in the running hand-over (max kCtrlHandoverRounds)
     bool m_modeOk = false;       // CAL_ctrlMode in the A2L
     bool m_spOk = false;         // CAL_ctrlAttSp_0..2 in the A2L
@@ -193,6 +214,8 @@ private:
     QLabel *m_inForce[3] = { nullptr, nullptr, nullptr };
     QGroupBox *m_spBox = nullptr, *m_thrBox = nullptr, *m_altBox = nullptr;
     // height group
+    QLabel *m_altRefusalLbl = nullptr;
+    QPushButton *m_altRefusalClose = nullptr, *m_altForceBtn = nullptr;
     QLabel *m_altBindLbl = nullptr, *m_altModeLbl = nullptr, *m_altReasonLbl = nullptr, *m_altHandLbl = nullptr,
            *m_altSpInForce = nullptr, *m_altWarnLbl = nullptr,
            *m_hErr = nullptr, *m_hVel = nullptr, *m_hThr = nullptr, *m_hHover = nullptr,

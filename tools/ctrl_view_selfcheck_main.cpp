@@ -8,7 +8,9 @@
 
 #include <QApplication>
 #include <QCoreApplication>
+#include <QFile>
 #include <QFileInfo>
+#include <QRegularExpression>
 #include <QEventLoop>
 #include <QLabel>
 #include <QMessageBox>
@@ -43,7 +45,7 @@ void wait(int ms)
 constexpr quint32 kBase = 0x1000;
 constexpr int kOffState = 0x00, kOffStatus = 0x04, kOffTrips = 0x08, kOffRoll = 0x0C, kOffSp0 = 0x10,
           kOffMode = 0x14, kOffReason = 0x18,
-          kOffThrCmd = 0x20, kOffSpDown = 0x24, kOffPosDown = 0x28, kOffVelDown = 0x2C, kOffVertOk = 0x30;
+          kOffThrCmd = 0x20, kOffSpDown = 0x24, kOffPosDown = 0x28, kOffVelDown = 0x2C, kOffVertOk = 0x30, kOffTick = 0x34, kOffPitch = 0x38;
 
 struct Rig {
     CtrlView view;
@@ -56,6 +58,8 @@ struct Rig {
     float thrCmd = 11.8f, spDown = -1.0f, posDown = -1.0f, velDown = 0.0f;
     quint8 vertOk = 1;
     double altMode = 0, altSp = 0;
+    float pitch = 0.0f;          // AttPitch [deg] of the next sample()
+    quint32 tick = 1000, tickStep = 10;   // NavTickMs [ms]: advances by tickStep per sample (0 = the board repeats itself)
     quint32 extraStatus = 0;     // CtrlStatus bits OR-ed into every sample (value 64 = height hold engaged)
     double handThrust = 0;       // CAL_ctrlThrustN of readBack() unless an explicit value is given
     double hoverWord = 11.8;     // CAL_ctrlHoverN of readBack()
@@ -68,6 +72,8 @@ struct Rig {
             A2lMeas x; x.name = n; x.addr = kBase + quint32(off); x.type = t; meas.append(x);
         };
         m("EscMotorState", kOffState, A2lType::Uint8);
+        m("NavTickMs", kOffTick, A2lType::Uint32);
+        m("AttPitch", kOffPitch, A2lType::Float32);
         m("CtrlStatus", kOffStatus, A2lType::Uint32);
         m("CtrlTrips", kOffTrips, A2lType::Uint32);
         m("AttRoll", kOffRoll, A2lType::Float32);
@@ -126,10 +132,41 @@ struct Rig {
         std::memcpy(b.data() + kOffPosDown, &posDown, 4);
         std::memcpy(b.data() + kOffVelDown, &velDown, 4);
         b[kOffVertOk] = char(vertOk);
+        tick += tickStep;
+        qToLittleEndian<quint32>(tick, b.data() + kOffTick);
+        std::memcpy(b.data() + kOffPitch, &pitch, 4);
         XcpClient::Measurements mm;
         mm.blockBase = { kBase };
         mm.blockRaw = { b };
-        view.feedSample(mm);
+        view.noteSample(mm);        // XcpPanel::onMeasurements: every valid sample ...
+        view.feedSample(mm);        // ... and the display feed (here: every sample as well)
+    }
+    // n samples with the current stimulus (default: 250 ms of the 100 Hz board stream)
+    void burst(int n = 25)
+    {
+        for (int i = 0; i < n; ++i)
+            sample(2);
+    }
+    // a sample seen only by the per-sample path (the 10 Hz display feed does not get it)
+    void noteOnly(quint32 status)
+    {
+        QByteArray b(0x40, '\0');
+        b[kOffState] = char(2);
+        qToLittleEndian<quint32>(status | extraStatus, b.data() + kOffStatus);
+        tick += tickStep;
+        qToLittleEndian<quint32>(tick, b.data() + kOffTick);
+        std::memcpy(b.data() + kOffThrCmd, &thrCmd, 4);
+        XcpClient::Measurements mm;
+        mm.blockBase = { kBase };
+        mm.blockRaw = { b };
+        view.noteSample(mm);
+    }
+    bool shown(const QString &needle)
+    {
+        for (QLabel *l : view.findChildren<QLabel *>())
+            if (!l->isHidden() && l->text().contains(needle))
+                return true;
+        return false;
     }
     void readBack(double mode, double r = 0, double p = 0, double y = -1, double thrust = -1,
                   double tilt = 30, bool fresh = true)
@@ -208,7 +245,7 @@ struct Rig {
         altMode = 1;
         readBack(1);
         extraStatus = 64;           // the firmware reports it engaged
-        sample(2);
+        burst();
         writes.clear();
     }
     QDoubleSpinBox *spin(int i) { return view.findChildren<QDoubleSpinBox *>().value(i); }
@@ -472,14 +509,15 @@ int main(int argc, char **argv)
         r.readBack(0);
         check("height: ARMED but SHADOW -> disabled, reason names DRIVE",
               !r.button("Height hold")->isEnabled() && r.hasText("needs the controller in DRIVE"));
-        check("height: setpoint entry and nudges disabled while not in height hold",
+        check("height: setpoint entry and nudges disabled while not engaged",
               !r.buttonN("Set", 1)->isEnabled() && !r.button("+0.1")->isEnabled() && !r.button("-0.1")->isEnabled()
               && !r.spin(4)->isEnabled());
         r.answerDialogYes();
         r.button("Drive")->click();
         r.readBack(1);
         r.sample(2);
-        check("height: ARMED + DRIVE + NavVerticalOk + thrust in band -> Height hold enabled", r.button("Height hold")->isEnabled());
+        check("height: ARMED + DRIVE + steady hover + typed thrust near hover -> Height hold enabled",
+              r.button("Height hold")->isEnabled());
         r.vertOk = 0;
         r.sample(2);
         check("height: NavVerticalOk 0 -> disabled with the reason",
@@ -493,36 +531,88 @@ int main(int argc, char **argv)
               !r.button("Height hold")->isEnabled() && r.hasText("Manual throttle is ON in the Motors tab"));
     }
     {
-        Rig r;                      // engage gate: hand thrust inside hover +-20 % (read-back), like the firmware
+        Rig r;                      // thrust band (GUI 18 %), from the hover read-back
         r.handThrust = 0.0;
         r.armed();
         r.answerDialogYes();
         r.button("Drive")->click();
         r.readBack(1);
         r.sample(2);
-        check("height: hand thrust 0 N (outside the band) -> refused, reason says raise the typed thrust",
-              !r.button("Height hold")->isEnabled() && r.hasText("raise the typed thrust to about hover first")
-              && r.hasText("9.4 .. 14.2 N around 11.8 N"));
+        check("height: typed thrust 0 N -> refused live, with the numbers and the band",
+              !r.button("Height hold")->isEnabled() && r.hasText("set the typed thrust to about 11.8 N first")
+              && r.hasText("9.7 .. 13.9 N"));
         r.writes.clear();
         r.button("Height hold")->click();
         check("height: refused engage writes nothing", r.writes.isEmpty());
-        r.handThrust = 11.8;
-        r.readBack(1);
-        check("height: 11.8 N -> enabled", r.button("Height hold")->isEnabled());
-        r.handThrust = 14.3;
-        r.readBack(1);
-        check("height: 14.3 N (above 14.16) -> disabled", !r.button("Height hold")->isEnabled());
-        r.handThrust = 9.5;
-        r.readBack(1);
-        check("height: 9.5 N (above 9.44) -> enabled", r.button("Height hold")->isEnabled());
+        for (const double th : { 11.8, 13.9, 9.7 }) {
+            r.handThrust = th;
+            r.readBack(1);
+            check(qPrintable(QString("height: typed thrust %1 N inside the band -> enabled").arg(th)),
+                  r.button("Height hold")->isEnabled());
+        }
+        for (const double th : { 14.0, 9.6 }) {
+            r.handThrust = th;
+            r.readBack(1);
+            check(qPrintable(QString("height: typed thrust %1 N outside the band -> disabled").arg(th)),
+                  !r.button("Height hold")->isEnabled());
+        }
         r.hoverWord = 5.0;          // outside the accepted 8..16 N: 11.8 N is assumed, and said
         r.handThrust = 0.0;
         r.readBack(1);
         check("height: hover word outside 8..16 -> 11.8 N assumed for the band and the reason says so",
               !r.button("Height hold")->isEnabled() && r.hasText("11.8 N is assumed"));
     }
+    {
+        Rig r;                      // tilt (roll / pitch of the stream, deg) and vertical speed (NavVelDown, m/s)
+        r.handThrust = 11.0;
+        r.armed();
+        r.answerDialogYes();
+        r.button("Drive")->click();
+        r.readBack(1);
+        r.sample(2, 0, 0, 30.0f);
+        check("height: roll 30 deg: 11.0 N x 0.87 = 9.5 N is outside -> disabled, reason names the tilt",
+              !r.button("Height hold")->isEnabled() && r.hasText("x tilt 0.87"));
+        r.handThrust = 11.8;
+        r.readBack(1);
+        check("height: roll 30 deg: 11.8 N x 0.87 = 10.2 N is inside -> enabled", r.button("Height hold")->isEnabled());
+        r.pitch = 60.0f;            // cos 30 x cos 60 = 0.43, floored at 0.7: 11.8 x 0.7 = 8.3 N outside
+        r.sample(2, 0, 0, 30.0f);
+        check("height: tilt is floored at 0.7 like the firmware (8.3 N outside)",
+              !r.button("Height hold")->isEnabled() && r.hasText("x tilt 0.70"));
+        r.pitch = 0.0f;
+        r.velDown = 0.26f;
+        r.sample(2, 0, 0, 30.0f);
+        check("height: vertical speed 0.26 m/s -> disabled, 'steady hover' and the limit named",
+              !r.button("Height hold")->isEnabled() && r.hasText("above 0.25 m/s") && r.hasText("steady hover"));
+        r.velDown = -0.3f;
+        r.sample(2, 0, 0, 30.0f);
+        check("height: climbing at 0.3 m/s is refused as well", !r.button("Height hold")->isEnabled());
+        r.velDown = 0.25f;
+        r.sample(2, 0, 0, 30.0f);
+        check("height: 0.25 m/s is allowed", r.button("Height hold")->isEnabled());
+        wait(700);                  // no new sample: roll / pitch / speed are older than 200 ms
+        check("height: no sample younger than 200 ms -> disabled, 'waiting for roll / pitch'",
+              !r.button("Height hold")->isEnabled() && r.hasText("Waiting for roll / pitch"));
+    }
+    {
+        Rig r;                      // a pending CAL_ctrlThrustN write blocks the engage click
+        r.handThrust = 11.8;
+        r.armed();
+        r.answerDialogYes();
+        r.button("Drive")->click();
+        r.readBack(1);
+        r.sample(2);
+        r.writes.clear();
+        r.button("Set")->click();   // the typed-thrust Set: its read-back is outstanding
+        check("height: pending thrust write -> Height hold disabled with the reason",
+              !r.button("Height hold")->isEnabled() && r.hasText("read-back of the typed thrust"));
+        r.button("Height hold")->click();
+        check("height: the click is ignored (mode word not written)", r.nWrites("CAL_ctrlAltMode") == 0);
+        r.readBack(1);
+        check("height: after the read-back it is enabled again", r.button("Height hold")->isEnabled());
+    }
 
-    // 13. engage: request -> pending -> confirmed only by a FRESH read-back; engaged = status value 64
+    // 13. engage: request -> pending -> read-back; engaged = status value 64; a refusal is a notice
     {
         Rig r;
         r.handThrust = 11.8;
@@ -535,40 +625,27 @@ int main(int argc, char **argv)
         r.button("Height hold")->click();
         check("height: engage writes CAL_ctrlAltMode = 1 and nothing else",
               r.writes.size() == 1 && r.writes[0] == qMakePair(QString("CAL_ctrlAltMode"), 1.0));
-        check("height: label says pending, not engaged",
-              r.hasText("CAL_ctrlAltMode): pending") && !r.button("Height hold")->isEnabled());
+        check("height: label says pending, typed thrust waits for the confirmation",
+              r.hasText("CAL_ctrlAltMode): pending") && !r.button("Height hold")->isEnabled()
+              && !r.button("Set")->isEnabled() && r.hasText("Waiting for the height request to be confirmed"));
         r.altMode = 1;
         r.readBack(1, 0, 0, -1, -1, 30, /*fresh=*/false);
         check("height: stale read-back does not confirm", r.hasText("CAL_ctrlAltMode): pending"));
         r.readBack(1);
-        check("height: mode 1 read back but no status value 64 -> SELECTED, NOT ENGAGED (not 'engaged')",
-              r.hasText("CAL_ctrlAltMode): SELECTED, NOT ENGAGED") && !r.hasText("ENGAGED (CtrlStatus value 64)")
-              && r.button("Height hold")->isChecked());
-        check("height: setpoint entry and nudges enabled while selected",
-              r.buttonN("Set", 1)->isEnabled() && r.button("+0.1")->isEnabled() && r.spin(4)->isEnabled());
-        r.sample(2, 1 | 32);
-        check("height: status value 32 decoded and its reason shown",
-              r.hasText("Status: driving, height hold selected, not engaged")
-              && r.hasText("the firmware reports it is waiting (CtrlStatus value 32)"));
-        r.handThrust = 5.0;
-        r.readBack(1);
-        check("height: reason names the band computed from the hover read-back",
-              r.hasText("the hand thrust 5.0 N is outside the take-over band 9.4 .. 14.2 N (hover 11.8 N)"));
-        r.handThrust = 11.8;
-        r.vertOk = 0;
-        r.readBack(1);
-        r.sample(2, 1 | 32);
-        check("height: vertical estimate not valid is named as the reason", r.hasText("the height estimate is not valid"));
-        r.vertOk = 1;
+        check("height: mode word 1 without value 64 is NOT 'engaged': defensive display, typed thrust still enabled",
+              r.hasText("requested - not confirmed") && !r.hasText("ENGAGED (CtrlStatus value 64)") && r.button("Set")->isEnabled()
+              && !r.hasText("engages by itself") && !r.hasText("waiting:"));
+        check("height: setpoint entry stays disabled until value 64", !r.buttonN("Set", 1)->isEnabled());
         r.extraStatus = 64;
         r.sample(2, 1);
-        check("height: status value 64 -> ENGAGED from the live status, status line decodes it",
+        check("height: status value 64 -> ENGAGED from the live status, typed thrust disabled",
               r.hasText("CAL_ctrlAltMode): ENGAGED (CtrlStatus value 64)") && r.hasText("Status: driving, height hold engaged")
-              && !r.hasText("NOT ENGAGED -"));
-        check("height: hand-over value shown while in hold", r.hasText("Hand-over thrust: 11.8 N"));
+              && !r.button("Set")->isEnabled() && r.buttonN("Set", 1)->isEnabled() && r.button("Height hold")->isChecked());
+        r.burst();
+        check("height: hand-over value shown while engaged", r.hasText("Hand-over thrust: 11.8 N"));
     }
     {
-        Rig r;                      // the firmware refuses (reads 0 back)
+        Rig r;                      // refused: the firmware cleared the mode word (read-back 0), no value 32 seen
         r.handThrust = 11.8;
         r.armed();
         r.answerDialogYes();
@@ -578,8 +655,51 @@ int main(int argc, char **argv)
         r.button("Height hold")->click();
         r.altMode = 0;
         r.readBack(1);
-        check("height: refusal reported, label stays BY HAND",
-              r.bannerVisibleWith("Height hold was not accepted") && r.hasText("CAL_ctrlAltMode): BY HAND"));
+        check("refusal via read-back: 'Height hold refused:' with the values at the click, typed thrust stays",
+              r.shown("Height hold refused:") && r.shown("Nothing changed - the typed thrust stays in force")
+              && r.hasText("CAL_ctrlAltMode): BY HAND") && r.button("Set")->isEnabled());
+        check("refusal: when nothing violated at the click it says so",
+              r.hasText("no engage condition was violated at the click (typed thrust 11.8 N x tilt 1.00, hover 11.8 N"));
+        r.sample(2);
+        r.sample(2, 1);
+        r.readBack(1);
+        check("refusal: the notice stays (not wiped by later samples or read-backs)", r.shown("Height hold refused:"));
+        r.button("Dismiss")->click();
+        check("refusal: dismissable", !r.shown("Height hold refused:"));
+    }
+    {
+        Rig r;                      // refused: value 32 in the PER-SAMPLE path only (a 300 ms flag the display feed can miss)
+        r.handThrust = 11.8;
+        r.armed();
+        r.answerDialogYes();
+        r.button("Drive")->click();
+        r.readBack(1);
+        r.sample(2);
+        r.button("Height hold")->click();
+        r.noteOnly(32);             // not shown by the 10 Hz display feed, only seen by the per-sample dispatch
+        check("refusal via per-sample value 32: notice shown before any read-back, request closed",
+              r.shown("Height hold refused:") && !r.hasText("CAL_ctrlAltMode): pending"));
+        r.readBack(1);
+        int n = 0;
+        for (QLabel *l : r.view.findChildren<QLabel *>())
+            if (!l->isHidden() && l->text().contains("Height hold refused:"))
+                ++n;
+        check("refusal: one notice, not two, when the read-back follows", n == 1);
+        r.writes.clear();
+        r.button("Height hold")->click();
+        r.altMode = 1;
+        r.readBack(1);
+        r.extraStatus = 64;
+        r.sample(2, 1);
+        check("refusal: a later successful engagement replaces (hides) it", !r.shown("Height hold refused:"));
+    }
+    {
+        Rig r;                      // value 32 without a recent request of ours is only a status text
+        r.handThrust = 11.8;
+        r.armed();
+        r.sample(2, 32);
+        check("value 32 without a request: no refusal notice, status text decodes it",
+              !r.shown("Height hold refused:") && r.hasText("height hold request refused"));
     }
 
     // 14. setpoint entry and nudges
@@ -627,14 +747,14 @@ int main(int argc, char **argv)
               r.bannerVisibleWith("not in force") && r.bannerVisibleWith("zeroes it whenever CAL_ctrlAltMode is not 1"));
     }
 
-    // 15. hand-over back to thrust by hand: two steps, the thrust first
+    // 15. hand-over back to thrust by hand: two steps, the thrust first, from the mean of the last 200 ms
     {
         Rig r;
         r.inHold();
         r.thrCmd = 11.84f;
-        r.sample(2);
+        r.burst();
         r.button("Thrust by hand")->click();
-        check("hand-over step 1: only CAL_ctrlThrustN = 11.8 (0.1 N rounding) is written, mode untouched",
+        check("hand-over step 1: only CAL_ctrlThrustN = 11.8 (mean, 0.1 N rounding) is written, mode untouched",
               r.writes.size() == 1 && r.writes[0].first == "CAL_ctrlThrustN" && std::fabs(r.writes[0].second - 11.8) < 1e-9);
         check("hand-over: label names the value being handed over", r.hasText("handing over 11.8 N"));
         r.readBack(1, 0, 0, -1, 11.8);
@@ -646,6 +766,29 @@ int main(int argc, char **argv)
         r.sample(2);
         check("hand-over: fresh read-back 0 -> BY HAND, no reset notice",
               r.hasText("CAL_ctrlAltMode): BY HAND") && !r.bannerVisibleWith("ended"));
+    }
+    {
+        Rig r;                      // one noisy sample does not decide: the value is the mean of the window
+        r.inHold();
+        r.thrCmd = 12.6f;
+        r.sample(2);
+        r.thrCmd = 11.8f;
+        r.burst(5);
+        r.button("Thrust by hand")->click();
+        check("hand-over: a single outlier sample moves the mean by < 0.05 N (11.8 written, not 12.6)",
+              r.writes.size() == 1 && std::fabs(r.writes[0].second - 11.8) < 1e-9);
+        r.readBack(1, 0, 0, -1, 11.8);
+        check("hand-over: ... and does not make the drift check abort", r.nWrites("CAL_ctrlAltMode") == 1);
+    }
+    {
+        Rig r;                      // the final mode-0 write is not confirmed in time
+        r.inHold();
+        r.button("Thrust by hand")->click();
+        r.readBack(1, 0, 0, -1, 11.8);
+        check("hand-over: mode 0 written after the thrust confirmation", r.nWrites("CAL_ctrlAltMode") == 1);
+        wait(1700);
+        check("hand-over: unconfirmed mode-0 write -> notice that the mode is unknown",
+              r.bannerVisibleWith("CAL_ctrlAltMode = 0 was not confirmed"));
     }
     {
         Rig r;                      // the thrust write is not confirmed in time
@@ -684,24 +827,42 @@ int main(int argc, char **argv)
               !r.button("Thrust by hand")->isEnabled() && r.hasText("No usable CtrlThrustCmd"));
     }
     {
-        Rig r;                      // sample age: the CtrlThrustCmd used must be younger than 200 ms
+        Rig r;                      // PC clock: the newest sample must be younger than 200 ms
         r.inHold();
         wait(700);                  // no new sample; the stale timer refreshes the controls at 500 ms
         check("hand-over: CtrlThrustCmd older than 200 ms -> refused with the age and the limit",
               !r.button("Thrust by hand")->isEnabled() && r.hasText("limit 200 ms"));
+        r.writes.clear();
         r.button("Thrust by hand")->click();
         check("hand-over: refusal writes nothing", r.writes.isEmpty());
-        r.sample(2);
-        check("hand-over: a fresh sample makes it available again", r.button("Thrust by hand")->isEnabled());
+        r.burst();
+        check("hand-over: fresh samples make it available again", r.button("Thrust by hand")->isEnabled());
     }
     {
-        Rig r;                      // the thrust moved while the write was on its way: re-write, then switch
+        Rig r;                      // board clock: the same NavTickMs again is not a new sample
+        r.inHold();
+        r.tickStep = 0;
+        wait(300);
+        r.sample(2);                // repeats the board tick: age keeps growing although the PC receives data
+        check("hand-over: samples with a repeating NavTickMs do not refresh the age -> refused",
+              !r.button("Thrust by hand")->isEnabled() && r.hasText("limit 200 ms"));
+    }
+    {
+        Rig r;                      // fewer than 5 samples in the last 200 ms of the board clock
+        r.inHold();
+        r.tick += 1000;             // the newest sample is 1 s ahead of everything before it
+        r.sample(2);
+        check("hand-over: fewer than 5 samples in the window -> refused with the reason",
+              !r.button("Thrust by hand")->isEnabled() && r.hasText("Fewer than 5 CtrlThrustCmd samples in the last 200 ms"));
+    }
+    {
+        Rig r;                      // the thrust moved by more than 0.5 N while the write was on its way: re-write
         r.inHold();
         r.button("Thrust by hand")->click();
         r.thrCmd = 12.4f;
-        r.sample(2);
+        r.burst();
         r.readBack(1, 0, 0, -1, 11.8);
-        check("hand-over drift: thrust moved by > 0.3 N -> the new value 12.4 is written, mode NOT yet",
+        check("hand-over drift: moved by 0.6 N (> 0.5) -> the new mean 12.4 is written, mode NOT yet",
               r.nWrites("CAL_ctrlThrustN") == 2 && std::fabs(r.writes.last().second - 12.4) < 1e-9
               && r.nWrites("CAL_ctrlAltMode") == 0);
         r.readBack(1, 0, 0, -1, 12.4);
@@ -709,21 +870,78 @@ int main(int argc, char **argv)
               r.nWrites("CAL_ctrlAltMode") == 1 && r.writes.last().first == "CAL_ctrlAltMode");
     }
     {
-        Rig r;                      // keeps drifting: three rounds, then abort, height hold stays
+        Rig r;                      // 0.4 N is inside the 0.5 N threshold: no re-write
+        r.inHold();
+        r.button("Thrust by hand")->click();
+        r.thrCmd = 12.2f;
+        r.burst();
+        r.readBack(1, 0, 0, -1, 11.8);
+        check("hand-over drift: 0.4 N is within the threshold -> straight to the mode write",
+              r.nWrites("CAL_ctrlThrustN") == 1 && r.nWrites("CAL_ctrlAltMode") == 1);
+    }
+    {
+        Rig r;                      // keeps drifting: three rounds, then abort + an explicit "switch anyway"
         r.inHold();
         r.button("Thrust by hand")->click();
         float t = 11.8f;
         for (int i = 0; i < 3; ++i) {
             t += 0.6f;
             r.thrCmd = t;
-            r.sample(2);
+            r.burst();
             r.readBack(1, 0, 0, -1, r.writes.last().second);
         }
         check("hand-over drift: three thrust writes, then abort - the mode is never written",
               r.nWrites("CAL_ctrlThrustN") == 3 && r.nWrites("CAL_ctrlAltMode") == 0);
         check("hand-over drift: abort says what happened and that height hold stays",
-              r.bannerVisibleWith("kept moving by more than 0.3 N during 3 attempts")
+              r.bannerVisibleWith("kept moving by more than 0.5 N during 3 attempts")
               && r.bannerVisibleWith("Height hold stays in force"));
+        check("hand-over drift: a 'Switch anyway with 13.6 N' button appears",
+              !r.button("Switch anyway")->isHidden() && r.button("Switch anyway")->text() == "Switch anyway with 13.6 N");
+        r.thrCmd = 15.0f;           // keeps moving: the forced switch must not check drift
+        r.burst();
+        r.button("Switch anyway")->click();
+        check("switch anyway: writes the offered 13.6 N as hand thrust, mode not yet",
+              r.nWrites("CAL_ctrlThrustN") == 4 && std::fabs(r.writes.last().second - 13.6) < 1e-9
+              && r.nWrites("CAL_ctrlAltMode") == 0 && r.button("Switch anyway")->isHidden());
+        r.readBack(1, 0, 0, -1, 13.6);
+        check("switch anyway: after the read-back the mode is written without a drift check",
+              r.nWrites("CAL_ctrlAltMode") == 1 && r.writes.last() == qMakePair(QString("CAL_ctrlAltMode"), 0.0));
+    }
+    {
+        Rig r;                      // the offer is gone on any state change (disarm)
+        r.inHold();
+        r.button("Thrust by hand")->click();
+        float t = 11.8f;
+        for (int i = 0; i < 3; ++i) {
+            t += 0.6f;
+            r.thrCmd = t;
+            r.burst();
+            r.readBack(1, 0, 0, -1, r.writes.last().second);
+        }
+        const bool offered = !r.button("Switch anyway")->isHidden();
+        r.extraStatus = 0;
+        r.sample(0);
+        check("switch anyway: offered after the abort, gone after a disarm", offered && r.button("Switch anyway")->isHidden());
+    }
+    {
+        Rig r;                      // ... and after 5 s (height hold itself lasts: samples and read-backs keep coming)
+        r.inHold();
+        r.button("Thrust by hand")->click();
+        float t = 11.8f;
+        for (int i = 0; i < 3; ++i) {
+            t += 0.6f;
+            r.thrCmd = t;
+            r.burst();
+            r.readBack(1, 0, 0, -1, r.writes.last().second);
+        }
+        const bool offered = !r.button("Switch anyway")->isHidden();
+        for (int i = 0; i < 27; ++i) {
+            wait(200);
+            r.burst(2);
+            r.readBack(1, 0, 0, -1, 11.8);
+        }
+        check("switch anyway: gone after 5 s while height hold is still in force",
+              offered && r.button("Switch anyway")->isHidden() && r.hasText("CAL_ctrlAltMode): ENGAGED"));
     }
     {
         Rig r;                      // Shadow during the hand-over
@@ -769,31 +987,39 @@ int main(int argc, char **argv)
               && !r.bannerVisibleWith("Not switched") && r.nWrites("CAL_ctrlAltMode") == 0);
     }
 
-    // 16. the typed-thrust entry while height hold is requested or engaged
+    // 16. the typed-thrust entry: closed while ENGAGED (value 64), open otherwise
     {
         Rig r;
         r.inHold();                 // engaged (status value 64)
         r.thrCmd = 12.34f;
-        r.sample(2);
-        check("thrust box in hold: entry and Set disabled, with the reason",
+        r.burst();
+        check("thrust box engaged: entry and Set disabled, with the reason",
               !r.button("Set")->isEnabled() && !r.spin(3)->isEnabled()
               && r.hasText("Height hold is in force - thrust is set by the height controller; use Thrust by hand first"));
+        r.writes.clear();
         r.button("Set")->click();
-        check("thrust box in hold: Set writes nothing", r.writes.isEmpty());
-        check("thrust box in hold: the typed word is shown as NOT in force, the real thrust as in force",
+        check("thrust box engaged: Set writes nothing", r.writes.isEmpty());
+        check("thrust box engaged: the typed word is shown as NOT in force, the real thrust as in force",
               r.hasText("hand value (not in force): 11.80 N") && r.hasText("in force: 12.34 N (CtrlThrustCmd)"));
         r.extraStatus = 0;
-        r.sample(2);                // requested (mode 1 read back) but not engaged: still the height controller's
-        check("thrust box with mode 1 requested, not engaged: still disabled",
-              !r.button("Set")->isEnabled() && r.hasText("hand value (not in force)"));
-        r.altMode = 0;
-        r.readBack(1);
-        r.sample(2);
-        check("thrust box after the hand-over: enabled again, shows the value in force",
-              r.button("Set")->isEnabled() && r.hasText("in force: 11.80 N") && !r.hasText("hand value (not in force)"));
+        r.sample(2);                // the mode word still reads 1, value 64 is gone
+        check("thrust box with mode word 1 but no value 64: the hand word flies, entry enabled",
+              r.button("Set")->isEnabled() && !r.hasText("hand value (not in force)") && r.hasText("in force: 11.80 N"));
     }
 
-    // 17. the firmware ends height hold on its own
+    // 17. Shadow from height hold, and a hold the firmware ends on its own
+    {
+        Rig r;
+        r.inHold();
+        r.button("Shadow")->click();
+        r.altMode = 0;
+        r.extraStatus = 0;
+        r.readBack(0);
+        r.sample(2);
+        check("Shadow from height hold: 'Shadow: height hold cleared, motors get nothing', not 'ended by the firmware'",
+              r.bannerVisibleWith("Shadow: height hold cleared, motors get nothing") && !r.bannerVisibleWith("ended by the firmware")
+              && r.hasText("CAL_ctrlAltMode): BY HAND") && r.hasText("CAL_ctrlMode): SHADOW"));
+    }
     {
         Rig r;
         r.inHold();
@@ -801,8 +1027,9 @@ int main(int argc, char **argv)
         r.extraStatus = 0;
         r.readBack(1);
         r.sample(2);
-        check("height: firmware reset (armed, no request) reported",
-              r.bannerVisibleWith("Height hold was ended by the firmware") && r.hasText("CAL_ctrlAltMode): BY HAND"));
+        check("height: firmware reset (armed, no request) reported, with the need for a new request",
+              r.bannerVisibleWith("Height hold was ended by the firmware") && r.bannerVisibleWith("a new request is needed")
+              && r.hasText("CAL_ctrlAltMode): BY HAND"));
     }
     {
         Rig r;
@@ -813,14 +1040,18 @@ int main(int argc, char **argv)
         check("height: reset on disarm names the state", r.bannerVisibleWith("Height hold ended: the vehicle left ARMED"));
     }
 
-    // 18. read-outs and the status-value-16 warning
+    // 18. read-outs, hover latch and the status-value-16 warning
     {
         Rig r;
         r.inHold();
         r.posDown = 5.2f; r.spDown = 5.0f; r.velDown = -0.3f; r.thrCmd = 12.34f;
         r.sample(2);
-        check("height read-outs: error +0.20 (positive = too low), climb +0.30, thrust 12.34, hover 11.80, NavVerticalOk valid",
-              r.hasText("+0.20") && r.hasText("+0.30") && r.hasText("12.34") && r.hasText("11.80") && r.hasText("1 (valid)"));
+        check("height read-outs: error +0.20 (positive = too low), climb +0.30, thrust 12.34, hover latched 11.80, NavVerticalOk valid",
+              r.hasText("+0.20") && r.hasText("+0.30") && r.hasText("12.34") && r.hasText("11.80 (latched)") && r.hasText("1 (valid)"));
+        r.hoverWord = 14.0;
+        r.readBack(1);
+        check("hover cell: while engaged it keeps the value latched at engagement, not the live word",
+              r.hasText("11.80 (latched)") && !r.hasText("14.00"));
         check("height read-outs: gains from read-back", r.hasText("Kp 2.70 N/m  Kd 2.50 N/(m/s)  Ki 0.50 N/(m s)"));
         auto warnShown = [&]() {
             for (QLabel *l : r.view.findChildren<QLabel *>())
@@ -836,9 +1067,13 @@ int main(int argc, char **argv)
         check("value 16 set: status text decodes it", r.hasText("height estimate invalid, thrust frozen"));
         r.sample(2, 1);
         check("value 16 cleared: warning gone", !warnShown());
+        r.extraStatus = 0;
+        r.sample(2);
+        check("not engaged: height error is dashed (no 0.00 / +0.20 without a target), hover shows the live word",
+              !r.hasText("+0.20") && r.hasText("14.00") && !r.hasText("(latched)"));
         r.posDown = std::nanf("");
         r.sample(2);
-        check("NaN NavPosDown: height error dashed, no crash", !r.hasText("+0.20"));
+        check("NaN NavPosDown: no crash, error dashed", !r.hasText("+0.20"));
         r.hoverWord = 5.0;
         r.readBack(1);
         check("hover word outside 8..16: the read-out shows the value in force (11.80 assumed)", r.hasText("11.80 (assumed)"));
@@ -873,18 +1108,18 @@ int main(int argc, char **argv)
         g_dialogText.clear();
         answerDialog(false);
         r.button("Drive")->click();
-        check("Drive dialog: states 'Height mode after this: BY HAND' and the take-over band",
-              g_dialogText.contains("Height mode after this: BY HAND") && g_dialogText.contains("9.4 .. 14.2 N")
-              && g_dialogText.contains("clears it on every Shadow"));
+        check("Drive dialog: states 'Height mode after this: BY HAND', the steady-hover condition and the band",
+              g_dialogText.contains("Height mode after this: BY HAND") && g_dialogText.contains("9.7 .. 13.9 N")
+              && g_dialogText.contains("clears it on every Shadow") && g_dialogText.contains("0.25 m/s")
+              && !g_dialogText.contains("engages by itself"));
     }
 
-    // 21. the REAL firmware A2L, if it is next to this repo (CI has no AurixTricore: skipped there)
+    // 21. the REAL firmware A2L (found relative to the source dir, not the working directory); CI has none: skipped
     {
         const QStringList cands = {
             qEnvironmentVariable("AURIX_A2L"),
+            QString::fromLatin1(AURIXGUI_SOURCE_DIR) + "/../AurixTricore/docs/AurixTricore.a2l",
             QCoreApplication::applicationDirPath() + "/../../AurixTricore/docs/AurixTricore.a2l",
-            QCoreApplication::applicationDirPath() + "/../AurixTricore/docs/AurixTricore.a2l",
-            QStringLiteral("../AurixTricore/docs/AurixTricore.a2l"),
         };
         QString path;
         for (const QString &c : cands)
@@ -893,7 +1128,7 @@ int main(int argc, char **argv)
                 break;
             }
         if (path.isEmpty()) {
-            std::printf("[SKIP] real A2L: ../AurixTricore/docs/AurixTricore.a2l not found (set AURIX_A2L to point at it)\n");
+            std::printf("[SKIP] real A2L: AurixTricore/docs/AurixTricore.a2l not found next to the source dir (set AURIX_A2L)\n");
         } else {
             const QVector<A2lChar> chars = A2lModel::parseFile(path);
             const QVector<A2lMeas> meas = A2lModel::parseMeasurements(path);
@@ -909,7 +1144,8 @@ int main(int argc, char **argv)
             for (const char *n : { "CAL_ctrlAltMode", "CAL_ctrlAltSpM", "CAL_ctrlAltKp", "CAL_ctrlAltKd", "CAL_ctrlAltKi",
                                    "CAL_ctrlHoverN", "CAL_ctrlThrustN" })
                 if (!fc(n)) missing << n;
-            for (const char *n : { "CtrlThrustCmd", "CtrlAltSpDown", "NavPosDown", "NavVelDown", "NavVerticalOk", "CtrlStatus" })
+            for (const char *n : { "CtrlThrustCmd", "CtrlAltSpDown", "NavPosDown", "NavVelDown", "NavVerticalOk", "CtrlStatus",
+                                   "AttRoll", "AttPitch" })
                 if (!fm(n)) missing << n;
             if (!missing.isEmpty()) {
                 std::printf("[SKIP] real A2L %s lacks: %s (firmware height hold not in this A2L yet)\n",
@@ -924,7 +1160,7 @@ int main(int argc, char **argv)
                 check("real A2L: CAL_ctrlHoverN float32 limits 8 .. 16 (the band the GUI computes from)",
                       fc("CAL_ctrlHoverN")->type == A2lType::Float32 && fc("CAL_ctrlHoverN")->lo == kCtrlHoverMin
                       && fc("CAL_ctrlHoverN")->hi == kCtrlHoverMax);
-                check("real A2L: CtrlThrustCmd / CtrlAltSpDown / NavPosDown / NavVelDown float32, NavVerticalOk present",
+                check("real A2L: CtrlThrustCmd / CtrlAltSpDown / NavPosDown / NavVelDown float32, AttRoll / AttPitch present",
                       fm("CtrlThrustCmd")->type == A2lType::Float32 && fm("CtrlAltSpDown")->type == A2lType::Float32
                       && fm("NavPosDown")->type == A2lType::Float32 && fm("NavVelDown")->type == A2lType::Float32);
                 CtrlView real;
@@ -935,6 +1171,37 @@ int main(int argc, char **argv)
                     if (l->text().contains("Height hold is not part of the loaded A2L"))
                         inert = true;
                 check("real A2L: the Height group resolves every name (not inert)", !inert);
+            }
+        }
+    }
+
+    // 22. the per-sample wiring: XcpPanel::onMeasurements must hand EVERY valid sample to CtrlView::noteSample
+    // (the hand-over, the engage gate and the 300 ms refusal flag depend on it). XcpPanel needs a whole window
+    // and a UDP socket, so this reads the source: deleting the call, or moving it under the 10 Hz display
+    // branch, fails here.
+    {
+        QFile f(QString::fromLatin1(AURIXGUI_SOURCE_DIR) + "/xcppanel.cpp");
+        bool ok = f.open(QIODevice::ReadOnly);
+        check("wiring: xcppanel.cpp readable from the source dir", ok);
+        if (ok) {
+            const QString src = QString::fromUtf8(f.readAll());
+            const int a = src.indexOf("void XcpPanel::onMeasurements(");
+            const int b = a >= 0 ? src.indexOf("\nvoid XcpPanel::", a + 10) : -1;
+            const QString body = (a >= 0 && b > a) ? src.mid(a, b - a) : QString();
+            const int c = body.indexOf("m_ctrlView->noteSample(m)");
+            check("wiring: onMeasurements calls m_ctrlView->noteSample(m)", c >= 0);
+            if (c >= 0) {
+                int depth = 0;
+                for (int i = 0; i < c; ++i)
+                    depth += (body[i] == QLatin1Char('{')) - (body[i] == QLatin1Char('}'));
+                const QRegularExpression underShow(QStringLiteral("if \\(show\\)\\s*\\{?\\s*(if \\(m_ctrlView\\)\\s*)?$"));
+                const int ls = body.lastIndexOf(QLatin1Char(0x0A), c) + 1;
+                const bool live = body.mid(ls, c - ls).trimmed().isEmpty() || body.mid(ls, c - ls).trimmed() == QLatin1String("if (m_ctrlView)");
+                check("wiring: the call is not commented out", live);
+                check("wiring: the call is in the function body (not inside a block), after the validity check",
+                      depth == 1 && c > body.indexOf("const bool show") && c > body.indexOf("if (!m.valid)"));
+                check("wiring: the call is not under the 10 Hz display branch (if (show))",
+                      !underShow.match(body.left(c)).hasMatch());
             }
         }
     }
