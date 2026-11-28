@@ -337,9 +337,10 @@ void CtrlView::buildUi()
         b->setFocusPolicy(Qt::NoFocus);
         b->setMinimumHeight(30);
     }
-    m_altHandBtn->setToolTip(tr("CAL_ctrlAltMode = 0. First writes CAL_ctrlThrustN = the thrust in force (CtrlThrustCmd, "
-                                "0.1 N, sample younger than 200 ms), waits for its read-back, re-writes it if the thrust moved "
-                                "by more than 0.3 N meanwhile, and only then switches - the hand thrust word takes over at once."));
+    m_altHandBtn->setToolTip(tr("CAL_ctrlAltMode = 0. First writes CAL_ctrlThrustN = the mean of CtrlThrustCmd over the last "
+                                "200 ms (at least 5 samples, the newest younger than 200 ms; rounded to 0.1 N), waits for its "
+                                "read-back, re-writes it if the mean moved by more than 0.5 N meanwhile (3 rounds at most), "
+                                "and only then switches - the hand thrust word takes over at once."));
     m_altHoldBtn->setToolTip(tr("CAL_ctrlAltMode = 1: the firmware takes over the thrust and holds the height it has at "
                                 "engagement. Engage only in a steady hover: climb rate within 0.25 m/s, level, typed thrust near "
                                 "hover. If the firmware refuses, nothing changes and the typed thrust stays in force. The engaged "
@@ -697,6 +698,12 @@ void CtrlView::setConnected(bool connected)
     m_hoverLatched = qQNaN();
     m_altReqClock.invalidate();
     m_refusalPosted = false;
+    m_refusalClock.invalidate();
+    m_lostClock.invalidate();
+    m_altOpClock.invalidate();
+    m_altReqPcMs = -1;
+    m_refusedOnsetMs = -1;
+    m_hoverLatchPending = false;
     m_handoverRound = 0;
     m_handoverForce = false;
     m_forceThr = qQNaN();
@@ -956,21 +963,43 @@ void CtrlView::noteSample(const XcpClient::Measurements &m)
         const quint32 s = quint32(st);
         const bool engaged = (s & kCtrlStHeightEngaged) != 0;
         const bool refused = (s & kCtrlStHeightRefused) != 0;
+        const qint64 nowMs = m_pcClock.elapsed();
         if (engaged && !m_heightEngaged) {
-            // The hover value the firmware latched at engagement: what the word reads right now.
+            // The hover value the firmware latched at engagement: the newest read-back now, refreshed by the
+            // read-back requested right here (the stored one can be up to 3 s old).
             const double hw = m_cal.value(QStringLiteral("CAL_ctrlHoverN"), qQNaN());
             m_hoverLatched = std::isfinite(hw) ? ctrlHoverBand(hw).hover : qQNaN();
+            m_hoverLatchPending = true;
+            emit readBackRequested();
             m_altReqClock.invalidate();
             if (m_altRefusalLbl) {
                 m_altRefusalLbl->setVisible(false);
                 m_altRefusalClose->setVisible(false);
             }
+        } else if (!engaged && m_heightEngaged) {
+            m_hoverLatched = qQNaN();
+            m_hoverLatchPending = false;
+            // Value 64 went away. Operator actions (hand-over, Shadow), a disarm, a trip and a dropped Drive have
+            // their own messages; anything else is a hold the firmware lost.
+            double sv = 0.0, tr = 0.0, md = 1.0;
+            const bool stillArmed = !dec(m_idxState, &sv) || int(sv) == kCtrlArmedState;
+            const bool trip = m_haveTrips && dec(m_idxTrips, &tr) && quint32(tr) > m_trips;
+            const bool driveDropped = dec(m_idxMode, &md) && md == 0.0;
+            const bool operatorAct = m_handover || m_altModeReq == 0 || m_shadowHeld
+                                     || (m_altOpClock.isValid() && m_altOpClock.elapsed() < 3000)
+                                     || (m_shadowClock.isValid() && m_shadowClock.elapsed() < 5000);
+            if (stillArmed && !trip && !driveDropped && !operatorAct)
+                postLost();
         } else if (!engaged) {
             m_hoverLatched = qQNaN();
         }
         m_heightEngaged = engaged;
         m_heightFrozen = (s & kCtrlStHeightInvalid) != 0;
-        if (refused && !m_prevRefused
+        // Value 32 = the firmware cancelled a request. It only counts for OUR request if the flag appeared after
+        // the request was sent: an older flag still in its ~300 ms tail must not refuse a new request.
+        if (refused && !m_prevRefused)
+            m_refusedOnsetMs = nowMs;
+        if (refused && m_refusedOnsetMs >= m_altReqPcMs && m_altReqPcMs >= 0
             && (m_altModeReq == 1 || (m_altReqClock.isValid() && m_altReqClock.elapsed() < 3000)))
             postRefusal(true);
         m_prevRefused = refused;
@@ -1025,6 +1054,8 @@ void CtrlView::noteTrip(quint32 status, quint32 trips)
     if (trips > m_trips) {
         if (m_handover)
             endHandover();     // a trip ends a running hand-over; the trip banner below is the message
+        m_forceThr = qQNaN();   // and withdraws a 'switch anyway' offer
+        m_forceTimer.stop();
         const QString reason = ctrlTripReason(m_idxTripReason >= 0 ? m_tripReason : m_faultSeen);
         setNotice(tr("The firmware dropped the controller to SHADOW (trip %1, %2 since the last one): %3. "
                      "Motors get nothing from it; mode and setpoints were reset.")
@@ -1072,6 +1103,14 @@ void CtrlView::onCharsRead(const QMap<QString, double> &values, bool fresh)
     }
     m_calAge.restart();
     m_haveCal = true;
+    if (m_hoverLatchPending && m_heightEngaged) {
+        // the hover word as read right after engagement (the firmware latched what it had at that moment)
+        const auto hv = values.constFind(QStringLiteral("CAL_ctrlHoverN"));
+        if (hv != values.constEnd() && std::isfinite(hv.value())) {
+            m_hoverLatched = ctrlHoverBand(hv.value()).hover;
+            m_hoverLatchPending = false;
+        }
+    }
 
     const QString kMode = QStringLiteral("CAL_ctrlMode");
     if (values.contains(kMode) && std::isfinite(values.value(kMode))) {
@@ -1125,7 +1164,9 @@ void CtrlView::onCharsRead(const QMap<QString, double> &values, bool fresh)
         } else {
             if (m_prevAltMode == 1 && newAlt == 0 && !m_handover
                 && !(m_tripClock.isValid() && m_tripClock.elapsed() < 5000)
-                && !(m_shadowClock.isValid() && m_shadowClock.elapsed() < 5000)) {
+                && !(m_shadowClock.isValid() && m_shadowClock.elapsed() < 5000)
+                && !(m_refusalClock.isValid() && m_refusalClock.elapsed() < 1000)   // a refusal's own 1 -> 0
+                && !(m_lostClock.isValid() && m_lostClock.elapsed() < 3000)) {      // 'LOST' was already said
                 setNotice(!armed()
                               ? tr("Height hold ended: the vehicle left ARMED (now %1) and the firmware reset the height mode, "
                                    "setpoint and thrust.").arg(motorStateName(m_state))
@@ -1209,6 +1250,7 @@ void CtrlView::onCharsRead(const QMap<QString, double> &values, bool fresh)
                     m_banner->setVisible(false);
                     emit logMessage(QStringLiteral("[Ctrl] hand-over thrust confirmed by read-back: %1 N").arg(req, 0, 'f', 1));
                     m_altModeReq = 0;
+                    m_altOpClock.restart();
                     m_altModeTimer.start(kConfirmMs);
                     emit logMessage(QStringLiteral("[Ctrl] thrust by hand requested (CAL_ctrlAltMode = 0)"));
                     writeWord(QStringLiteral("CAL_ctrlAltMode"), 0.0);
@@ -1365,7 +1407,10 @@ QString CtrlView::thrustDisabledReason() const
     if (!m_connected)
         return tr("Not connected.");
     if (isStale())
-        return tr("No live data (stale).");
+        return (m_heightEngaged && altUnavailableReason().isEmpty())
+                   ? tr("No live data (stale) - height hold was engaged at the last sample: the thrust is set by the height "
+                        "controller, the typed thrust is not in force. Shadow / DISARM still work.")
+                   : tr("No live data (stale).");
     if (!armed())
         return tr("Vehicle is %1: the firmware keeps thrust only while ARMED and resets it to 0 otherwise.")
             .arg(motorStateName(m_state));
@@ -1448,7 +1493,15 @@ void CtrlView::updateInForce()
         }
     }
 
-    if (!std::isnan(m_thrReq)) {
+    const bool dataStale = m_connected && m_haveSample && isStale() && altUnavailableReason().isEmpty();
+    if (dataStale) {
+        // Nothing is "in force" that cannot be seen: with the stream stalled the hold thrust may still be flying.
+        m_thrInForce->setText(m_heightEngaged
+                                  ? tr("hand value (not in force): %1 N\nin force: unknown (data stale)")
+                                        .arg(m_cal.value(QStringLiteral("CAL_ctrlThrustN"), qQNaN()), 0, 'f', 2)
+                                  : tr("in force: unknown (data stale)"));
+        m_thrInForce->setStyleSheet(css(kColGrey));
+    } else if (!std::isnan(m_thrReq)) {
         m_thrInForce->setText(tr("pending..."));
         m_thrInForce->setStyleSheet(QStringLiteral("QLabel { font-style: italic; }"));
     } else if (heightInForce() && calOk && m_cal.contains(QStringLiteral("CAL_ctrlThrustN"))) {
@@ -1604,6 +1657,8 @@ void CtrlView::onShadowClicked()
     // nothing is reported as "not confirmed".
     m_shadowHeld = heightEngaged() || m_prevAltMode == 1 || m_altModeReq == 1;
     m_shadowClock.restart();    // the 1 -> 0 of the mode word that follows is ours, not "ended by the firmware"
+    m_forceThr = qQNaN();       // a 'switch anyway' offer is withdrawn
+    m_forceTimer.stop();
     endHandover();              // also drops the hand-over's thrust write, which is purged with the rest
     m_altModeReq = -1;
     m_altSpReq = qQNaN();
@@ -1770,8 +1825,9 @@ QString CtrlView::altSetpointReason() const
 
 void CtrlView::showAltStale()
 {
+    const QString t = (m_connected && m_haveSample) ? tr("unknown (data stale)") : QStringLiteral("--");
     for (QLabel *l : { m_hErr, m_hVel, m_hThr, m_hVertOk }) {
-        l->setText("--");
+        l->setText(t);
         l->setStyleSheet(css(kColGrey));
     }
     m_altWarnLbl->setVisible(false);   // a stale value is not shown as live
@@ -1791,10 +1847,18 @@ void CtrlView::updateAlt()
     const bool engaged = avail && heightEngaged();
     // In height hold = engaged (value 64, DAQ truth) or the mode word reads 1 (requested, not confirmed).
     const bool inHold = avail && armed() && (engaged || (known && m_prevAltMode == 1));
+    const bool dataStale = avail && m_connected && m_haveSample && isStale();
+    const bool refusalWindow = m_refusalClock.isValid() && m_refusalClock.elapsed() < 1000;
+    if (dataStale)
+        showAltStale();   // the read-outs follow every refresh, not only the 500 ms stale timer
 
     // mode label: what is in force is decided by CtrlStatus value 64, never by the mode word alone
     if (!avail) {
         m_altModeLbl->setText(tr("Height mode (CAL_ctrlAltMode): n/a"));
+        m_altModeLbl->setStyleSheet(css(kColGrey));
+    } else if (dataStale) {
+        // Before every other branch: with the stream stalled neither the engaged state nor the mode is known.
+        m_altModeLbl->setText(tr("Height mode (CAL_ctrlAltMode): unknown (data stale)"));
         m_altModeLbl->setStyleSheet(css(kColGrey));
     } else if (m_handover) {
         m_altModeLbl->setText(tr("Height mode: handing over %1 N...").arg(m_handoverThr, 0, 'f', 1));
@@ -1810,7 +1874,7 @@ void CtrlView::updateAlt()
     } else if (!known) {
         m_altModeLbl->setText(tr("Height mode (CAL_ctrlAltMode): --"));
         m_altModeLbl->setStyleSheet(css(kColGrey));
-    } else if (m_prevAltMode == 1) {
+    } else if (m_prevAltMode == 1 && !refusalWindow) {
         // Should not happen with the firmware contract (a request either engages or is cleared).
         m_altModeLbl->setText(tr("Height mode (CAL_ctrlAltMode): requested - not confirmed (the mode word reads 1, "
                                  "CtrlStatus value 64 is not set); the typed thrust stays in force"));
@@ -1849,14 +1913,17 @@ void CtrlView::updateAlt()
     }
 
     // "switch anyway": only offered right after an aborted hand-over, only while height hold lasts
-    if (!inHold || m_handover) {
+    // Cleared when the data goes stale, value 64 goes away, the vehicle leaves ARMED / Drive, a trip or Shadow
+    // happens (those clear it elsewhere too). Kept when value 16 (frozen) appears: switching to the typed
+    // thrust is exactly what the operator should do then - with the CURRENT mean, taken at the click.
+    if (!(avail && armed() && engaged && m_prevMode == 1) || m_handover) {
         m_forceThr = qQNaN();
         m_forceTimer.stop();
     }
     m_altForceBtn->setVisible(std::isfinite(m_forceThr));
     m_altForceBtn->setEnabled(std::isfinite(m_forceThr));
     if (std::isfinite(m_forceThr))
-        m_altForceBtn->setText(tr("Switch anyway with %1 N").arg(m_forceThr, 0, 'f', 1));
+        m_altForceBtn->setText(tr("Switch anyway (current thrust)"));   // no number: the value is taken at the click
 
     // setpoint
     const QString spReason = avail ? altSetpointReason() : unavail;
@@ -1866,7 +1933,10 @@ void CtrlView::updateAlt()
     m_altUpBtn->setEnabled(spOk);
     m_altDownBtn->setEnabled(spOk);
     const QString kSp = QStringLiteral("CAL_ctrlAltSpM");
-    if (!std::isnan(m_altSpReq)) {
+    if (dataStale) {
+        m_altSpInForce->setText(tr("setpoint in force: unknown (data stale)"));
+        m_altSpInForce->setStyleSheet(css(kColGrey));
+    } else if (!std::isnan(m_altSpReq)) {
         m_altSpInForce->setText(tr("setpoint in force: pending..."));
         m_altSpInForce->setStyleSheet(QStringLiteral("QLabel { font-style: italic; }"));
     } else if (avail && calOk && m_cal.contains(kSp) && std::isfinite(m_cal.value(kSp))) {
@@ -1887,7 +1957,11 @@ void CtrlView::updateAlt()
     // Hover cell: while engaged the value the firmware latched at engagement (what flies), otherwise the live
     // word; a word outside 8..16 N is replaced by 11.8 N and the cell says so.
     const CtrlHoverBand hb = ctrlHoverBand(hover);
-    if (engaged && std::isfinite(m_hoverLatched)) {
+    if (dataStale) {
+        m_hHover->setText(tr("unknown (data stale)"));
+        m_hHover->setStyleSheet(css(kColGrey));
+        m_hHover->setToolTip(QString());
+    } else if (engaged && std::isfinite(m_hoverLatched)) {
         m_hHover->setText(QString::asprintf("%.2f (latched)", m_hoverLatched));
         m_hHover->setStyleSheet(QString());
         m_hHover->setToolTip(tr("Hover feed-forward latched at engagement; changing CAL_ctrlHoverN now has no effect until the "
@@ -1939,6 +2013,7 @@ void CtrlView::onAltHoldClicked()
     }
     m_reqSnapshot = buildGate();
     m_altReqClock.restart();
+    m_altReqPcMs = m_pcClock.elapsed();   // value 32 only counts if it appeared after this
     m_refusalPosted = false;
     m_notice.clear();
     m_banner->setVisible(false);
@@ -1959,6 +2034,7 @@ void CtrlView::postRefusal(bool fromSample)
     if (m_refusalPosted)
         return;
     m_refusalPosted = true;
+    m_refusalClock.restart();     // the mode word's 1 -> 0 / a read-back that still says 1 belong to this refusal
     m_altReqClock.invalidate();
     const QString text = tr("Height hold refused: %1. Nothing changed - the typed thrust stays in force.")
                              .arg(ctrlHeightRefusalReason(m_reqSnapshot));
@@ -1973,6 +2049,20 @@ void CtrlView::postRefusal(bool fromSample)
         m_prevAltMode = -1;
         emit readBackRequested();
     }
+    updateInForce();
+    updateControls();
+}
+
+// Value 64 disappeared without an operator action, a disarm, a trip or a dropped Drive: the firmware lost the
+// hold (e.g. attitude estimate unusable). The typed thrust flies now - say so, with the number. An ordinary
+// refusal never gets here: value 64 was never set.
+void CtrlView::postLost()
+{
+    m_lostClock.restart();
+    const double x = std::isfinite(m_thrFast) ? m_thrFast : m_cal.value(QStringLiteral("CAL_ctrlThrustN"), qQNaN());
+    setNotice(tr("Height hold LOST - the typed thrust is in force now: %1 N (CtrlStatus value 64 went away without "
+                 "an operator action; a new request is needed).")
+                  .arg(std::isfinite(x) ? QString::number(x, 'f', 1) : QStringLiteral("--")));
     updateInForce();
     updateControls();
 }
@@ -2004,19 +2094,36 @@ void CtrlView::onAltByHandClicked()
     startHandover(hv, false);
 }
 
-// "Switch anyway": the explicit second click after three drifting rounds. The same two writes, without
-// the drift check; still only while the vehicle is ARMED, driving and height hold lasts.
+// "Switch anyway": the explicit second click after three drifting rounds. The same two writes, without the
+// drift check, but with the value taken NOW: the current 200 ms mean of >= 5 fresh samples (board tick advancing),
+// and only while height hold is engaged (value 64 in a live sample) and the vehicle is ARMED and driving. Value 16
+// (frozen) does not prevent it - it is the reason to switch. Otherwise it refuses with a message.
 void CtrlView::onAltForceClicked()
 {
-    const double hv = m_forceThr;
-    if (!std::isfinite(hv) || !armed() || m_prevMode != 1 || m_modeReq >= 0 || m_handover || !std::isnan(m_thrReq)
-        || !altModeKnown() || !ctrlThrustWritable(hv, m_thrHi)) {
-        m_forceThr = qQNaN();
+    if (!std::isfinite(m_forceThr))
+        return;
+    m_forceThr = qQNaN();
+    m_forceTimer.stop();
+    QString why;
+    if (!armed() || m_prevMode != 1 || m_modeReq >= 0 || m_handover)
+        why = tr("the vehicle is not ARMED and driving any more");
+    else if (!heightEngaged())
+        why = tr("height hold is no longer engaged (CtrlStatus value 64 is not set in a live sample)");
+    else if (const QString r = altByHandReason(); !r.isEmpty())
+        why = r;
+    if (!why.isEmpty()) {
+        setNotice(tr("Not switched to thrust by hand: %1").arg(why));
         updateControls();
         return;
     }
-    m_forceThr = qQNaN();
-    m_forceTimer.stop();
+    double mean = 0.0;
+    ctrlMeanRecent(m_thrHist, kCtrlHandoverWindowMs, kCtrlHandoverMinSamples, &mean);
+    const double hv = ctrlHandoverThrust(mean, m_thrHi);
+    if (!ctrlThrustWritable(hv, m_thrHi)) {
+        setNotice(tr("Not switched to thrust by hand: no usable CtrlThrustCmd."));
+        updateControls();
+        return;
+    }
     startHandover(hv, true);
 }
 

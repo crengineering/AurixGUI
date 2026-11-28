@@ -105,6 +105,7 @@ private:
     bool heightInForce() const;             // requested (mode 1 read back) or engaged
     CtrlHeightGate buildGate() const;       // the engage interlock's inputs right now
     void postRefusal(bool fromSample);      // a request was refused: say why, until dismissed or replaced
+    void postLost();                        // value 64 went away without an operator action
     void onAltForceClicked();
     void startHandover(double hv, bool force);
     void abortHandoverWithOffer(const QString &why, double offer);
@@ -150,6 +151,12 @@ private:
     double m_hoverLatched = qQNaN();     // CAL_ctrlHoverN in force when value 64 first appeared
     QElapsedTimer m_altReqClock;         // time of the last height request (valid until engaged / refused)
     bool m_refusalPosted = false;
+    QElapsedTimer m_refusalClock;        // ~1 s after a refusal: the 1 -> 0 of the mode word is the refusal, not 'ended'
+    QElapsedTimer m_lostClock;           // after a 'LOST' notice: no second notice for the same event
+    QElapsedTimer m_altOpClock;          // last operator-side write of the mode word (hand-over / Shadow)
+    qint64 m_altReqPcMs = -1;            // PC time of the last height request (value 32 must be newer)
+    qint64 m_refusedOnsetMs = -1;        // PC time the current value-32 flag was first seen
+    bool m_hoverLatchPending = false;    // refresh the latched hover from the next read-back after engagement
     CtrlHeightGate m_reqSnapshot;        // values at the click of that request, for the refusal text
     bool m_handoverForce = false;        // "switch anyway": no drift check
     double m_forceThr = qQNaN();         // the offered "switch anyway" value (NaN = no offer)

@@ -275,6 +275,21 @@ void answerDialog(bool yes)
     });
 }
 
+// Height hold engaged, then three hand-over rounds that keep drifting: ends with the abort notice and the
+// "Switch anyway" offer (thrust command 13.6 N at the end).
+void driftAbort(Rig &r)
+{
+    r.inHold();
+    r.button("Thrust by hand")->click();
+    float t = 11.8f;
+    for (int i = 0; i < 3; ++i) {
+        t += 0.6f;
+        r.thrCmd = t;
+        r.burst();
+        r.readBack(1, 0, 0, -1, r.writes.last().second);
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -895,15 +910,15 @@ int main(int argc, char **argv)
         check("hand-over drift: abort says what happened and that height hold stays",
               r.bannerVisibleWith("kept moving by more than 0.5 N during 3 attempts")
               && r.bannerVisibleWith("Height hold stays in force"));
-        check("hand-over drift: a 'Switch anyway with 13.6 N' button appears",
-              !r.button("Switch anyway")->isHidden() && r.button("Switch anyway")->text() == "Switch anyway with 13.6 N");
-        r.thrCmd = 15.0f;           // keeps moving: the forced switch must not check drift
+        check("hand-over drift: a 'Switch anyway' button appears, its label carries no (stale) number",
+              !r.button("Switch anyway")->isHidden() && r.button("Switch anyway")->text() == "Switch anyway (current thrust)");
+        r.thrCmd = 15.0f;           // keeps moving: the value is taken at the click, and the forced switch must not check drift
         r.burst();
         r.button("Switch anyway")->click();
-        check("switch anyway: writes the offered 13.6 N as hand thrust, mode not yet",
-              r.nWrites("CAL_ctrlThrustN") == 4 && std::fabs(r.writes.last().second - 13.6) < 1e-9
+        check("switch anyway: writes the CURRENT mean 15.0 N (not the 13.6 N of the offer), mode not yet",
+              r.nWrites("CAL_ctrlThrustN") == 4 && std::fabs(r.writes.last().second - 15.0) < 1e-9
               && r.nWrites("CAL_ctrlAltMode") == 0 && r.button("Switch anyway")->isHidden());
-        r.readBack(1, 0, 0, -1, 13.6);
+        r.readBack(1, 0, 0, -1, 15.0);
         check("switch anyway: after the read-back the mode is written without a drift check",
               r.nWrites("CAL_ctrlAltMode") == 1 && r.writes.last() == qMakePair(QString("CAL_ctrlAltMode"), 0.0));
     }
@@ -1021,10 +1036,17 @@ int main(int argc, char **argv)
               && r.hasText("CAL_ctrlAltMode): BY HAND") && r.hasText("CAL_ctrlMode): SHADOW"));
     }
     {
-        Rig r;
-        r.inHold();
+        Rig r;                      // mode word 1 -> 0 although value 64 was never seen
+        r.handThrust = 11.8;
+        r.armed();
+        r.answerDialogYes();
+        r.button("Drive")->click();
+        r.readBack(1);
+        r.sample(2);
+        r.button("Height hold")->click();
+        r.altMode = 1;
+        r.readBack(1);
         r.altMode = 0;
-        r.extraStatus = 0;
         r.readBack(1);
         r.sample(2);
         check("height: firmware reset (armed, no request) reported, with the need for a new request",
@@ -1040,6 +1062,184 @@ int main(int argc, char **argv)
         check("height: reset on disarm names the state", r.bannerVisibleWith("Height hold ended: the vehicle left ARMED"));
     }
 
+
+    // 23. the third review's probes
+    {
+        Rig r;                      // P1: per-sample 32, then a read-back that still says 1, then 0
+        r.handThrust = 11.8;
+        r.armed();
+        r.answerDialogYes();
+        r.button("Drive")->click();
+        r.readBack(1);
+        r.sample(2);
+        r.button("Height hold")->click();
+        r.noteOnly(32);
+        r.altMode = 1;
+        r.readBack(1);              // lands inside the firmware's window before it clears the word
+        check("P1: the read-back that still says 1 does not show 'requested - not confirmed'",
+              !r.hasText("requested - not confirmed") && r.shown("Height hold refused:"));
+        r.altMode = 0;
+        r.readBack(1);
+        check("P1: ... and the 1 -> 0 afterwards adds no 'ended by the firmware' (refusal notice only)",
+              !r.bannerVisibleWith("ended by the firmware") && !r.hasText("requested - not confirmed")
+              && !r.bannerVisibleWith("LOST") && r.shown("Height hold refused:") && r.hasText("CAL_ctrlAltMode): BY HAND"));
+    }
+    {
+        Rig r;                      // P2: engaged, then the stream stalls for 1.8 s
+        r.inHold();
+        wait(1800);
+        r.readBack(1);              // the 2 Hz read-back still arrives and says 1
+        check("P2: stale stream while engaged: mode, thrust, hover, setpoint and height read 'unknown (data stale)'",
+              r.hasText("Height mode (CAL_ctrlAltMode): unknown (data stale)") && r.hasText("in force: unknown (data stale)")
+              && r.hasText("setpoint in force: unknown (data stale)"));
+        int unknown = 0;
+        for (QLabel *l : r.view.findChildren<QLabel *>())
+            if (l->text() == "unknown (data stale)")
+                ++unknown;
+        check("P2: height error, climb rate, thrust and hover cells all say so (4 cells)", unknown >= 4);
+        check("P2: nothing claims the typed thrust is in force",
+              !r.hasText("in force: 11.80") && !r.hasText("requested - not confirmed") && !r.hasText("BY HAND")
+              && !r.hasText("ENGAGED (CtrlStatus") && r.hasText("hand value (not in force): 11.80 N"));
+        check("P2: typed thrust stays locked (last known state engaged), reason says so; hand-over refused for lack of samples",
+              !r.button("Set")->isEnabled() && r.hasText("height hold was engaged at the last sample")
+              && !r.button("Thrust by hand")->isEnabled() && r.hasText("No live data (stale): the thrust to hand over is not known"));
+        check("P2: Shadow stays available", r.button("Shadow")->isEnabled());
+        r.burst();
+        check("P2: data back -> engaged again", r.hasText("CAL_ctrlAltMode): ENGAGED") && r.hasText("in force: 11.80 N (CtrlThrustCmd)"));
+    }
+    {
+        Rig r;                      // P3: engaged, then 64 disappears with 32 appearing and the mode word reading 0
+        r.inHold();
+        r.extraStatus = 0;
+        r.sample(2, 32);
+        check("P3: 'Height hold LOST - the typed thrust is in force now: 11.8 N'",
+              r.bannerVisibleWith("Height hold LOST - the typed thrust is in force now: 11.8 N"));
+        check("P3: typed entry enabled within one display tick", r.button("Set")->isEnabled() && r.spin(3)->isEnabled());
+        r.altMode = 0;
+        r.readBack(1);
+        check("P3: the later 1 -> 0 read-back adds no second notice; not a refusal either",
+              r.bannerVisibleWith("LOST") && !r.bannerVisibleWith("ended by the firmware") && !r.shown("Height hold refused:"));
+    }
+    {
+        Rig r;                      // a disarm / trip is not a LOST hold
+        r.inHold();
+        r.extraStatus = 0;
+        r.sample(0);
+        check("no LOST on a disarm (value 64 goes with the state)", !r.bannerVisibleWith("LOST"));
+        Rig q;
+        q.inHold();
+        q.curMode = 0;
+        q.extraStatus = 0;
+        q.sample(2, 8, 1, 0.0f, 0.0f, 8);
+        check("no LOST on a trip: the trip banner stays", !q.bannerVisibleWith("LOST") && q.bannerVisibleWith("dropped the controller"));
+        Rig u;
+        u.inHold();
+        u.button("Shadow")->click();
+        u.extraStatus = 0;
+        u.sample(2);
+        check("no LOST after the operator's Shadow", !u.bannerVisibleWith("LOST"));
+    }
+    {
+        Rig r;                      // an old value-32 flag must not refuse a NEW request
+        r.handThrust = 11.8;
+        r.armed();
+        r.answerDialogYes();
+        r.button("Drive")->click();
+        r.readBack(1);
+        r.sample(2);
+        r.button("Height hold")->click();
+        r.noteOnly(32);
+        r.button("Dismiss")->click();
+        r.altMode = 0;
+        r.readBack(1);
+        wait(30);
+        r.button("Height hold")->click();       // second request inside the tail of the first refusal
+        r.noteOnly(32);                         // the same flag, still set (no new onset)
+        check("second request: the old value-32 flag does not refuse it (still pending, no notice)",
+              !r.shown("Height hold refused:") && r.hasText("CAL_ctrlAltMode): pending"));
+    }
+    {
+        Rig r;                      // hover latch: refreshed from the read-back right after engagement
+        r.handThrust = 11.8;
+        r.armed();
+        r.answerDialogYes();
+        r.button("Drive")->click();
+        r.readBack(1);
+        r.sample(2);
+        r.button("Height hold")->click();
+        r.altMode = 1;
+        r.readBack(1);
+        const int before = r.readBacks;
+        r.hoverWord = 12.5;
+        r.extraStatus = 64;
+        r.burst(3);
+        check("hover latch: a fresh read-back is requested when value 64 first appears", r.readBacks > before);
+        r.readBack(1);
+        r.hoverWord = 14.0;
+        r.readBack(1);
+        check("hover latch: takes the newest read-back (12.50), and later word changes do not move it",
+              r.hasText("12.50 (latched)") && !r.hasText("14.00"));
+    }
+
+    // 24. "Switch anyway": the value is taken at the click and the offer follows the state
+    {
+        Rig r;
+        driftAbort(r);
+        wait(700);                  // no fresh samples: the offer is still there (engaged, not stale), the click refuses
+        const int thrustWrites = r.nWrites("CAL_ctrlThrustN");
+        const bool offered = !r.button("Switch anyway")->isHidden();
+        r.button("Switch anyway")->click();
+        check("switch anyway without fresh samples: refused with a message, nothing written",
+              offered && r.nWrites("CAL_ctrlThrustN") == thrustWrites && r.bannerVisibleWith("Not switched to thrust by hand")
+              && r.bannerVisibleWith("limit 200 ms") && r.button("Switch anyway")->isHidden());
+    }
+    {
+        Rig r;
+        driftAbort(r);
+        const bool offered = !r.button("Switch anyway")->isHidden();
+        wait(1700);                 // the stream stalls: the offer goes
+        check("switch anyway: cleared when the data goes stale", offered && r.button("Switch anyway")->isHidden());
+    }
+    {
+        Rig r;
+        driftAbort(r);
+        r.extraStatus = 0;
+        r.sample(2);
+        check("switch anyway: cleared when value 64 disappears", r.button("Switch anyway")->isHidden());
+    }
+    {
+        Rig r;
+        driftAbort(r);
+        r.curMode = 0;
+        r.extraStatus = 0;
+        r.sample(2, 8, 1, 0.0f, 0.0f, 8);
+        check("switch anyway: cleared on a trip", r.button("Switch anyway")->isHidden());
+    }
+    {
+        Rig r;
+        driftAbort(r);
+        r.button("Shadow")->click();
+        check("switch anyway: cleared on Shadow", r.button("Switch anyway")->isHidden());
+    }
+    {
+        Rig r;
+        driftAbort(r);
+        r.curMode = 0;              // the controller leaves Drive (CtrlMode 0 in the stream)
+        r.sample(2);
+        check("switch anyway: cleared when the controller leaves Drive", r.button("Switch anyway")->isHidden());
+    }
+    {
+        Rig r;
+        driftAbort(r);
+        r.sample(2, 16);            // value 16: frozen estimate - the offer stays, it is the right thing to do
+        const bool kept = !r.button("Switch anyway")->isHidden();
+        r.thrCmd = 14.0f;
+        r.burst();
+        r.button("Switch anyway")->click();
+        check("switch anyway: kept when value 16 appears, and then writes the CURRENT mean 14.0 N",
+              kept && r.nWrites("CAL_ctrlThrustN") == 4 && std::fabs(r.writes.last().second - 14.0) < 1e-9);
+    }
+
     // 18. read-outs, hover latch and the status-value-16 warning
     {
         Rig r;
@@ -1048,6 +1248,7 @@ int main(int argc, char **argv)
         r.sample(2);
         check("height read-outs: error +0.20 (positive = too low), climb +0.30, thrust 12.34, hover latched 11.80, NavVerticalOk valid",
               r.hasText("+0.20") && r.hasText("+0.30") && r.hasText("12.34") && r.hasText("11.80 (latched)") && r.hasText("1 (valid)"));
+        r.readBack(1);              // the read-back requested at engagement (hover still 11.8)
         r.hoverWord = 14.0;
         r.readBack(1);
         check("hover cell: while engaged it keeps the value latched at engagement, not the live word",
