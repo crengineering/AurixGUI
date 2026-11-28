@@ -23,7 +23,7 @@
 
 namespace {
 
-constexpr int kStaleMs    = 1500;   // DAQ runs at 100 ms; >1.5 s without a sample = stale
+constexpr int kStaleMs    = 1500;   // DAQ runs at 10 ms (fw >= 1.19.36) or 100 ms; >1.5 s without a sample = stale
 constexpr int kCalStaleMs = 3000;   // CAL_ctrl* read-back polled at 2 Hz; >3 s old = unknown
 constexpr int kConfirmMs  = 1500;   // an unconfirmed write is given up after this
 constexpr double kPlotWindowS = 10.0;

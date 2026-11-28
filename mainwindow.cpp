@@ -177,9 +177,10 @@ MainWindow::MainWindow(QWidget *parent)
     connect(&m_scanWatcher, &QFutureWatcher<PortScan>::finished,
             this, &MainWindow::onPortScanFinished);
 
-    // Heartbeat: the firmware clears diag bit 11 (UART disconnected) as long
-    // as it keeps receiving bytes; > 2 s silence sets the bit. 500 ms gives
-    // a 4x margin. Byte value is irrelevant, any RX activity counts.
+    // Heartbeat for firmware before 1.19.37: it clears diag bit 11 (UART
+    // disconnected) as long as it receives 'H'; > 2 s silence sets the bit.
+    // From 1.19.37 the firmware has no UART-link fault and throws the byte
+    // away; the timer stays so older boards keep working.
     m_heartbeatTimer = new QTimer(this);
     m_heartbeatTimer->setInterval(500);
     connect(m_heartbeatTimer, &QTimer::timeout, this, [this]() {

@@ -24,6 +24,7 @@ static int selftestMf4(const QString &path)
         {"BaroAltitude",    "m",           true},
         {"TickMs",          "ms",          false},
         {"DiagStatus",      QString(),     false},
+        {"GuiRxTime",       "s",           true, true},   // float64 channel
     });
     for (int i = 0; i < 100; ++i) {
         const double p = 956.0 + 0.5 * std::sin(i * 0.1);
@@ -36,6 +37,7 @@ static int selftestMf4(const QString &path)
             44330.0 * (1.0 - std::pow(p / 1013.25, 0.190295)),
             double(1000 + i * 100),
             double((i >= 50) ? 0x10u : 0x00u),
+            12345.678 + i * 0.01,
         });
     }
     QString err;

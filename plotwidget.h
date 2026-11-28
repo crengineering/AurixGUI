@@ -65,7 +65,7 @@ private:
     QRectF plotArea() const;
 
     static constexpr double WINDOW_S   = 60.0;    // default visible time window
-    static constexpr int    MAX_POINTS = 12000;   // per series (~20 min @ 10 Hz)
+    static constexpr int    MAX_POINTS = 12000;   // per series (~20 min at the 10 Hz display feed)
     static constexpr double MIN_SPAN_S = 0.5;     // zoom-in limit on X
     static constexpr double MAX_SPAN_S = 24.0 * 3600.0; // zoom-out limit on X
 

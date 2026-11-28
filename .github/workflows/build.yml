@@ -85,6 +85,13 @@ jobs:
         shell: cmd
         run: build\Release\ctrl_view_selfcheck.exe
 
+      - name: Build DAQ stream self-check (headless)
+        run: cmake --build build --config Release --target daq_selfcheck
+
+      - name: Run DAQ stream self-check
+        shell: cmd
+        run: build\Release\daq_selfcheck.exe
+
       - name: Deploy Qt DLLs
         run: windeployqt --release build/Release/SerialMonitor.exe
 

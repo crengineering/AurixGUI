@@ -56,6 +56,7 @@ add_executable(SerialMonitor
     ctrlview.cpp
     ctrlview.h
     ctrlmath.h
+    daqmath.h
     $<$<BOOL:${WIN32}>:app.rc>
 )
 
@@ -215,3 +216,14 @@ add_executable(ctrl_view_selfcheck EXCLUDE_FROM_ALL
 target_include_directories(ctrl_view_selfcheck PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(ctrl_view_selfcheck PRIVATE Qt6::Widgets Qt6::Network)
 add_test(NAME ctrl_view_selfcheck COMMAND ctrl_view_selfcheck)
+
+# Pure logic of the DAQ stream handling (display throttle, NavTickMs time base,
+# lost/duplicated sample detector) -- header-only daqmath.h, no display, no
+# QApplication. Same isolation as ctrl_selfcheck.
+add_executable(daq_selfcheck EXCLUDE_FROM_ALL
+    tools/daq_selfcheck_main.cpp
+    daqmath.h
+)
+target_include_directories(daq_selfcheck PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(daq_selfcheck PRIVATE Qt6::Core)
+add_test(NAME daq_selfcheck COMMAND daq_selfcheck)

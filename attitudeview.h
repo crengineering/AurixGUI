@@ -13,8 +13,9 @@ class AttitudeGLWidget;
 
 // "Attitude" sub-tab (SYS1-015 -> SYS2-GUI-001/002 -> SWE1-GUI-001..004): a
 // 3D quadrocopter model that follows the firmware's body-to-NED attitude
-// quaternion over the existing XCP DAQ list (event channel 0, 100 ms) -- the
-// same delivery path PlotPane uses, not a second XCP session.
+// quaternion over the existing XCP DAQ list (event channel 0, 10 ms from fw
+// 1.19.36, 100 ms before) -- the same delivery path PlotPane uses, not a
+// second XCP session.
 //
 // Channels are resolved by NAME against the loaded A2L (AttQuat0..3,
 // AttRoll/Pitch/Yaw, AttState), mirroring PlotPane::setAvailable(); if the
