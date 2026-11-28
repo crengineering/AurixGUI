@@ -23,6 +23,15 @@ inline bool ctrlIsChar(const QString &name)
     return name.startsWith(QLatin1String("CAL_ctrl"));
 }
 
+// Measurements that are forced into every MF4 log with the controller's own: every Ctrl*
+// signal, plus the three the height error needs (NavPosDown, NavVelDown, NavVerticalOk) so it
+// is reconstructible from any recording (CtrlAltSpDown is a Ctrl* signal).
+inline bool logAlwaysSignal(const QString &name)
+{
+    return name.startsWith(QLatin1String("Ctrl")) || name == QLatin1String("NavPosDown")
+        || name == QLatin1String("NavVelDown") || name == QLatin1String("NavVerticalOk");
+}
+
 // One SHORT_UPLOAD window: [lo, lo+len).
 struct CtrlWindow {
     quint32 lo  = 0;
@@ -149,6 +158,11 @@ constexpr quint32 kCtrlStCoreSilent = 8u;   // no controller output for 50 ms (f
 // Height hold (fw >= 1.19.38): height estimate invalid, thrust frozen. Information, NOT a
 // fault bit: it is not part of the trip reasons and never turns the status line red.
 constexpr quint32 kCtrlStHeightInvalid = 16u;
+// Also information (fw >= 1.19.38): height hold selected (CAL_ctrlAltMode = 1) but not engaged
+// (hand thrust outside the take-over band, or vertical estimate not valid) / engaged (active).
+constexpr quint32 kCtrlStHeightSelected = 32u;
+constexpr quint32 kCtrlStHeightEngaged  = 64u;
+constexpr quint32 kCtrlStInfoMask = kCtrlStDriving | kCtrlStHeightInvalid | kCtrlStHeightSelected | kCtrlStHeightEngaged;
 
 inline QString ctrlStatusText(quint32 s)
 {
@@ -158,7 +172,9 @@ inline QString ctrlStatusText(quint32 s)
     if (s & kCtrlStTilt)       parts << QStringLiteral("tilt limit exceeded");
     if (s & kCtrlStCoreSilent) parts << QStringLiteral("flight core silent");
     if (s & kCtrlStHeightInvalid) parts << QStringLiteral("height estimate invalid, thrust frozen");
-    const quint32 other = s & ~(kCtrlStDriving | kCtrlStNavInvalid | kCtrlStTilt | kCtrlStCoreSilent | kCtrlStHeightInvalid);
+    if (s & kCtrlStHeightSelected) parts << QStringLiteral("height hold selected, not engaged");
+    if (s & kCtrlStHeightEngaged)  parts << QStringLiteral("height hold engaged");
+    const quint32 other = s & ~(kCtrlStInfoMask | kCtrlStNavInvalid | kCtrlStTilt | kCtrlStCoreSilent);
     if (other)
         parts << QStringLiteral("unknown bits 0x%1").arg(other, 0, 16);
     return parts.isEmpty() ? QStringLiteral("idle (shadow)") : parts.join(QStringLiteral(", "));
@@ -229,10 +245,43 @@ struct CtrlHeightGate {
     int  driving = 0;           // controller in Drive (board truth)
     int  manual = -1;           // CAL_motorManual as read back (1 = manual throttle on)
     int  vertOk = -1;           // NavVerticalOk (1 = height estimate valid)
+    double handThrust = qQNaN();// CAL_ctrlThrustN as read back (the firmware engages only inside the band)
+    double hover = qQNaN();     // CAL_ctrlHoverN as read back (NaN / outside 8..16 -> 11.8 assumed)
     bool altKnown = false;      // CAL_ctrlAltMode read-back is current
     int  altMode = 0;           // 1 = height hold in force
     bool pending = false;       // a request is waiting for its read-back
 };
+
+// The firmware's take-over band: hover +-20 %. CAL_ctrlHoverN is accepted in 8..16 N; a read-back
+// outside that (or none) is replaced by the default 11.8 N, and the caller says so.
+constexpr double kCtrlHoverMin = 8.0, kCtrlHoverMax = 16.0, kCtrlHoverDefault = 11.8, kCtrlBandFrac = 0.2;
+struct CtrlHoverBand {
+    double hover = kCtrlHoverDefault, lo = 0.0, hi = 0.0;
+    bool substituted = false;   // the read-back was missing / outside 8..16
+};
+inline CtrlHoverBand ctrlHoverBand(double hoverReadBack)
+{
+    CtrlHoverBand b;
+    const bool ok = std::isfinite(hoverReadBack) && hoverReadBack >= kCtrlHoverMin && hoverReadBack <= kCtrlHoverMax;
+    b.substituted = !ok;
+    b.hover = ok ? hoverReadBack : kCtrlHoverDefault;
+    b.lo = b.hover * (1.0 - kCtrlBandFrac);
+    b.hi = b.hover * (1.0 + kCtrlBandFrac);
+    return b;
+}
+inline bool ctrlInTakeoverBand(double thrust, const CtrlHoverBand &b)
+{
+    return std::isfinite(thrust) && thrust >= b.lo - 1e-6 && thrust <= b.hi + 1e-6;
+}
+
+// During the hand-over: has the thrust in force moved too far from the value being handed over?
+constexpr double kCtrlHandoverDriftN = 0.3;
+constexpr int    kCtrlHandoverRounds = 3;
+constexpr int    kCtrlHandoverMaxAgeMs = 200;   // age limit of the CtrlThrustCmd sample used
+inline bool ctrlHandoverDrifted(double handed, double newest)
+{
+    return !std::isfinite(handed) || !std::isfinite(newest) || std::fabs(newest - handed) > kCtrlHandoverDriftN;
+}
 
 // Empty = height hold may be requested; else the reason, in the words shown to the operator.
 // Manual throttle "unknown" is let through (the firmware refuses and the read-back says so),
@@ -254,6 +303,15 @@ inline QString ctrlHeightEngageReason(const CtrlHeightGate &g)
     if (g.vertOk != 1)
         return g.vertOk == 0 ? QStringLiteral("NavVerticalOk = 0: the height estimate is not valid.")
                              : QStringLiteral("Waiting for NavVerticalOk...");
+    if (!std::isfinite(g.handThrust))
+        return QStringLiteral("Waiting for the firmware read-back of CAL_ctrlThrustN...");
+    const CtrlHoverBand band = ctrlHoverBand(g.hover);
+    if (!ctrlInTakeoverBand(g.handThrust, band))
+        return QStringLiteral("Hand thrust %1 N is outside hover +-20 % (%2 .. %3 N around %4 N%5): raise the typed thrust "
+                              "to about hover first - height hold is engaged in the air.")
+            .arg(g.handThrust, 0, 'f', 1).arg(band.lo, 0, 'f', 1).arg(band.hi, 0, 'f', 1).arg(band.hover, 0, 'f', 1)
+            .arg(band.substituted ? QStringLiteral(", CAL_ctrlHoverN read-back outside 8..16 N so 11.8 N is assumed")
+                                  : QString());
     if (!g.altKnown)
         return QStringLiteral("Waiting for the firmware read-back of CAL_ctrlAltMode...");
     if (g.pending)
@@ -404,7 +462,7 @@ inline bool ctrlSelfCheck(QString *report)
     {
         CtrlHeightGate g;
         g.connected = true; g.stale = false; g.armed = true; g.modeKnown = true; g.driving = 1;
-        g.manual = 0; g.vertOk = 1; g.altKnown = true; g.altMode = 0;
+        g.manual = 0; g.vertOk = 1; g.altKnown = true; g.altMode = 0; g.handThrust = 11.8; g.hover = 11.8;
         check("height gate: all conditions met -> may engage", ctrlHeightEngageReason(g).isEmpty());
         CtrlHeightGate x = g; x.connected = false;
         check("height gate: not connected", ctrlHeightEngageReason(x).contains("Not connected"));
@@ -430,6 +488,27 @@ inline bool ctrlSelfCheck(QString *report)
         check("height gate: request pending blocks", !ctrlHeightEngageReason(x).isEmpty());
         x = g; x.altMode = 1;
         check("height gate: already in force", ctrlHeightEngageReason(x).contains("already"));
+        x = g; x.handThrust = 0.0;
+        check("height gate: hand thrust 0 N outside the band -> refused, 'raise the typed thrust'",
+              ctrlHeightEngageReason(x).contains("raise the typed thrust to about hover first"));
+        x = g; x.handThrust = 9.4;
+        const bool low94 = !ctrlHeightEngageReason(x).isEmpty();
+        x.handThrust = 9.5;
+        check("height gate: 9.4 N is outside the band (9.44 .. 14.16), 9.5 N inside", low94 && ctrlHeightEngageReason(x).isEmpty());
+        x = g; x.handThrust = 14.3;
+        check("height gate: 14.3 N outside the band", !ctrlHeightEngageReason(x).isEmpty());
+        x = g; x.handThrust = qQNaN();
+        check("height gate: no thrust read-back blocks", ctrlHeightEngageReason(x).contains("CAL_ctrlThrustN"));
+        x = g; x.hover = 14.0; x.handThrust = 12.0;
+        check("height gate: band follows the hover read-back (14 N -> 11.2 .. 16.8, 12 N inside)", ctrlHeightEngageReason(x).isEmpty());
+        x = g; x.hover = 5.0; x.handThrust = 0.0;
+        check("height gate: hover outside 8..16 -> 11.8 assumed and said so", ctrlHeightEngageReason(x).contains("11.8 N is assumed"));
+        check("hover band: 11.8 -> 9.44 .. 14.16; 20 N is substituted",
+              std::fabs(ctrlHoverBand(11.8).lo - 9.44) < 1e-9 && std::fabs(ctrlHoverBand(11.8).hi - 14.16) < 1e-9
+              && ctrlHoverBand(20.0).substituted && ctrlHoverBand(20.0).hover == 11.8
+              && ctrlHoverBand(qQNaN()).substituted && !ctrlHoverBand(8.0).substituted && !ctrlHoverBand(16.0).substituted);
+        check("hand-over drift: 0.29 N is fine, 0.31 N is not, NaN is",
+              !ctrlHandoverDrifted(11.8, 12.09) && ctrlHandoverDrifted(11.8, 12.11) && ctrlHandoverDrifted(11.8, qQNaN()));
     }
     check("hand-over thrust: 11.84 -> 11.8, 11.86 -> 11.9",
           std::fabs(ctrlHandoverThrust(11.84, 40) - 11.8) < 1e-9 && std::fabs(ctrlHandoverThrust(11.86, 40) - 11.9) < 1e-9);
@@ -449,7 +528,12 @@ inline bool ctrlSelfCheck(QString *report)
           ctrlStatusText(16) == "height estimate invalid, thrust frozen"
           && ctrlStatusText(17) == "driving, height estimate invalid, thrust frozen"
           && ctrlTripReason(16).contains("no reason") && kCtrlStHeightInvalid == 16u);
-    check("status 32 -> unknown bit shown", ctrlStatusText(32).contains("0x20"));
+    check("status 128 -> unknown bit shown", ctrlStatusText(128).contains("0x80"));
+    check("status 32 / 64 decode, information only", ctrlStatusText(32) == "height hold selected, not engaged" && ctrlStatusText(64 | 1) == "driving, height hold engaged" && ctrlTripReason(32 | 64).contains("no reason"));
+    check("log always: Ctrl*, CtrlAltSpDown, NavPosDown, NavVelDown, NavVerticalOk; not AttRoll",
+          logAlwaysSignal("CtrlStatus") && logAlwaysSignal("CtrlAltSpDown") && logAlwaysSignal("CtrlThrustCmd")
+          && logAlwaysSignal("NavPosDown") && logAlwaysSignal("NavVelDown") && logAlwaysSignal("NavVerticalOk")
+          && !logAlwaysSignal("AttRoll") && !logAlwaysSignal("NavPosNorth"));
     check("ctrlIsChar covers the height words incl. CAL_ctrlHoverN",
           ctrlIsChar("CAL_ctrlAltMode") && ctrlIsChar("CAL_ctrlAltSpM") && ctrlIsChar("CAL_ctrlAltKp")
           && ctrlIsChar("CAL_ctrlAltKd") && ctrlIsChar("CAL_ctrlAltKi") && ctrlIsChar("CAL_ctrlHoverN"));

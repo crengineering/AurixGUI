@@ -45,6 +45,9 @@ public:
 public slots:
     void setConnected(bool connected);
     void feedSample(const XcpClient::Measurements &m);
+    // Called by XcpPanel for EVERY valid DAQ sample (feedSample only gets the ~10 Hz display
+    // ones): keeps the newest CtrlThrustCmd and its receive time for the hand-over.
+    void noteSample(const XcpClient::Measurements &m);
     // Read-back of the CAL_ctrl* words by name. fresh = the read was issued
     // after the last CAL_ctrl* write was enqueued (a stale reply never confirms
     // a pending request).
@@ -97,6 +100,12 @@ private:
     void onAltSetpoint();
     void onAltNudge(double delta);
     void abortHandover(const QString &why);
+    bool heightEngaged() const;             // CtrlStatus value 64 in a live sample (DAQ truth)
+    bool heightInForce() const;             // requested (mode 1 read back) or engaged
+    QString notEngagedReason() const;       // why mode 1 is selected but value 64 is not set
+    bool checkHandoverAlive();              // ends the hand-over silently when ARMED / Drive is gone
+    void endHandover();
+    int  thrustAgeMs() const;               // age of the newest CtrlThrustCmd sample (-1 = none)
 
     void onApply();
     void onLevel();
@@ -121,7 +130,12 @@ private:
     // latest DAQ values of the height read-outs (NaN = not decoded in the newest sample)
     double m_thrCmd = qQNaN(), m_posDown = qQNaN(), m_velDown = qQNaN();
     int  m_vertOk = -1;
-    bool m_heightFrozen = false; // CtrlStatus bit 16
+    bool m_heightFrozen = false; // CtrlStatus value 16
+    bool m_heightSelNot = false; // CtrlStatus value 32: selected, not engaged
+    bool m_heightEngaged = false;// CtrlStatus value 64: engaged
+    double m_thrFast = qQNaN();  // newest CtrlThrustCmd of any valid sample (per-sample path)
+    QElapsedTimer m_thrFastClock;// receive time of that sample
+    int    m_handoverRound = 0;  // thrust writes done in the running hand-over (max kCtrlHandoverRounds)
     bool m_modeOk = false;       // CAL_ctrlMode in the A2L
     bool m_spOk = false;         // CAL_ctrlAttSp_0..2 in the A2L
     bool m_thrOk = false;        // CAL_ctrlThrustN in the A2L
