@@ -146,6 +146,9 @@ constexpr quint32 kCtrlStDriving = 1u;
 constexpr quint32 kCtrlStNavInvalid = 2u;
 constexpr quint32 kCtrlStTilt = 4u;
 constexpr quint32 kCtrlStCoreSilent = 8u;   // no controller output for 50 ms (fw >= 1.19.35; 5 ms before)
+// Height hold (fw >= 1.19.38): height estimate invalid, thrust frozen. Information, NOT a
+// fault bit: it is not part of the trip reasons and never turns the status line red.
+constexpr quint32 kCtrlStHeightInvalid = 16u;
 
 inline QString ctrlStatusText(quint32 s)
 {
@@ -154,7 +157,8 @@ inline QString ctrlStatusText(quint32 s)
     if (s & kCtrlStNavInvalid) parts << QStringLiteral("navigation estimate invalid");
     if (s & kCtrlStTilt)       parts << QStringLiteral("tilt limit exceeded");
     if (s & kCtrlStCoreSilent) parts << QStringLiteral("flight core silent");
-    const quint32 other = s & ~(kCtrlStDriving | kCtrlStNavInvalid | kCtrlStTilt | kCtrlStCoreSilent);
+    if (s & kCtrlStHeightInvalid) parts << QStringLiteral("height estimate invalid, thrust frozen");
+    const quint32 other = s & ~(kCtrlStDriving | kCtrlStNavInvalid | kCtrlStTilt | kCtrlStCoreSilent | kCtrlStHeightInvalid);
     if (other)
         parts << QStringLiteral("unknown bits 0x%1").arg(other, 0, 16);
     return parts.isEmpty() ? QStringLiteral("idle (shadow)") : parts.join(QStringLiteral(", "));
@@ -210,6 +214,86 @@ inline bool ctrlSameValue(double requested, double readBack)
 inline double ctrlUnwrapNext(double prevRaw, double prevUnwrapped, double raw)
 {
     return prevUnwrapped + ctrlWrap180(raw - prevRaw);
+}
+
+// ---- height hold (fw >= 1.19.38) ------------------------------------------
+
+constexpr double kCtrlAltNudgeM = 0.1;      // the two nudge buttons [m]
+
+// Everything the engage interlock looks at. -1 = unknown for the tri-state fields.
+struct CtrlHeightGate {
+    bool connected = false;
+    bool stale = true;          // no live DAQ samples
+    bool armed = false;         // EscMotorState == 2
+    bool modeKnown = false;     // CAL_ctrlMode / CtrlMode truth is current
+    int  driving = 0;           // controller in Drive (board truth)
+    int  manual = -1;           // CAL_motorManual as read back (1 = manual throttle on)
+    int  vertOk = -1;           // NavVerticalOk (1 = height estimate valid)
+    bool altKnown = false;      // CAL_ctrlAltMode read-back is current
+    int  altMode = 0;           // 1 = height hold in force
+    bool pending = false;       // a request is waiting for its read-back
+};
+
+// Empty = height hold may be requested; else the reason, in the words shown to the operator.
+// Manual throttle "unknown" is let through (the firmware refuses and the read-back says so),
+// every other unknown blocks.
+inline QString ctrlHeightEngageReason(const CtrlHeightGate &g)
+{
+    if (!g.connected)
+        return QStringLiteral("Not connected.");
+    if (g.stale)
+        return QStringLiteral("No live data (stale).");
+    if (!g.armed)
+        return QStringLiteral("Height hold needs the vehicle ARMED.");
+    if (!g.modeKnown)
+        return QStringLiteral("Waiting for the controller mode read-back...");
+    if (!g.driving)
+        return QStringLiteral("Height hold needs the controller in DRIVE (not SHADOW).");
+    if (g.manual == 1)
+        return QStringLiteral("Manual throttle is ON in the Motors tab; it wins over the controller.");
+    if (g.vertOk != 1)
+        return g.vertOk == 0 ? QStringLiteral("NavVerticalOk = 0: the height estimate is not valid.")
+                             : QStringLiteral("Waiting for NavVerticalOk...");
+    if (!g.altKnown)
+        return QStringLiteral("Waiting for the firmware read-back of CAL_ctrlAltMode...");
+    if (g.pending)
+        return QStringLiteral("Waiting for the read-back of the height request...");
+    if (g.altMode == 1)
+        return QStringLiteral("Height hold is already in force.");
+    return QString();
+}
+
+// The hand thrust to write before leaving height hold: the latest CtrlThrustCmd,
+// rounded to 0.1 N and held inside 0..hi. NaN = no usable value (never hand over blind).
+inline double ctrlHandoverThrust(double thrustCmd, double hi)
+{
+    if (!std::isfinite(thrustCmd) || !std::isfinite(hi) || hi < 0.0)
+        return qQNaN();
+    const double r = std::round(thrustCmd * 10.0) / 10.0;
+    return std::min(std::max(r, 0.0), std::floor(hi * 10.0 + 1e-9) / 10.0);
+}
+
+// Nudge: the read-back value +- delta, held inside the A2L limits, rounded to 1 mm so
+// repeated nudges do not accumulate float noise. NaN when there is no read-back.
+inline double ctrlNudgeTarget(double readBack, double delta, double lo, double hi)
+{
+    if (!std::isfinite(readBack) || !std::isfinite(delta))
+        return qQNaN();
+    double v = std::round((readBack + delta) * 1000.0) / 1000.0;
+    if (std::isfinite(lo)) v = std::max(v, lo);
+    if (std::isfinite(hi)) v = std::min(v, hi);
+    return v;
+}
+
+// Height error as shown: NavPosDown - CtrlAltSpDown (NED, down positive), so positive = too low.
+inline double ctrlHeightError(double posDown, double spDown)
+{
+    return (std::isfinite(posDown) && std::isfinite(spDown)) ? posDown - spDown : qQNaN();
+}
+// Vertical speed, upward positive.
+inline double ctrlClimbRate(double velDown)
+{
+    return std::isfinite(velDown) ? -velDown : qQNaN();
 }
 
 // Returns true if everything holds; appends one line per case to *report.
@@ -289,7 +373,6 @@ inline bool ctrlSelfCheck(QString *report)
     check("status 1 -> driving", ctrlStatusText(1) == "driving");
     check("status 3 -> driving + nav invalid", ctrlStatusText(3) == "driving, navigation estimate invalid");
     check("status 4 -> tilt", ctrlStatusText(4) == "tilt limit exceeded");
-    check("status 16 -> unknown bit shown", ctrlStatusText(16).contains("0x10"));
     check("trip reason: nav + tilt", ctrlTripReason(6) == "navigation estimate invalid + tilt limit exceeded");
     check("trip reason: core silent", ctrlTripReason(8).contains("flight core silent"));
     check("trip reason: 0 says none published", ctrlTripReason(0).contains("no reason"));
@@ -317,6 +400,73 @@ inline bool ctrlSelfCheck(QString *report)
         raw = r; un = nu;
     }
     check("yaw unwrap continuous across the seam", cont && std::fabs(un - 178.0 - 360.0 * std::round((un - 178.0) / 360.0)) < 1e-9);
+    // ---- height hold ------------------------------------------------------
+    {
+        CtrlHeightGate g;
+        g.connected = true; g.stale = false; g.armed = true; g.modeKnown = true; g.driving = 1;
+        g.manual = 0; g.vertOk = 1; g.altKnown = true; g.altMode = 0;
+        check("height gate: all conditions met -> may engage", ctrlHeightEngageReason(g).isEmpty());
+        CtrlHeightGate x = g; x.connected = false;
+        check("height gate: not connected", ctrlHeightEngageReason(x).contains("Not connected"));
+        x = g; x.stale = true;
+        check("height gate: stale", ctrlHeightEngageReason(x).contains("stale"));
+        x = g; x.armed = false;
+        check("height gate: not ARMED", ctrlHeightEngageReason(x).contains("ARMED"));
+        x = g; x.driving = 0;
+        check("height gate: SHADOW", ctrlHeightEngageReason(x).contains("DRIVE"));
+        x = g; x.modeKnown = false;
+        check("height gate: mode unknown blocks", !ctrlHeightEngageReason(x).isEmpty());
+        x = g; x.manual = 1;
+        check("height gate: manual throttle ON", ctrlHeightEngageReason(x).contains("Manual throttle"));
+        x = g; x.manual = -1;
+        check("height gate: manual unknown is let through", ctrlHeightEngageReason(x).isEmpty());
+        x = g; x.vertOk = 0;
+        check("height gate: NavVerticalOk 0", ctrlHeightEngageReason(x).contains("NavVerticalOk = 0"));
+        x = g; x.vertOk = -1;
+        check("height gate: NavVerticalOk unknown blocks", ctrlHeightEngageReason(x).contains("Waiting"));
+        x = g; x.altKnown = false;
+        check("height gate: alt mode unknown blocks", !ctrlHeightEngageReason(x).isEmpty());
+        x = g; x.pending = true;
+        check("height gate: request pending blocks", !ctrlHeightEngageReason(x).isEmpty());
+        x = g; x.altMode = 1;
+        check("height gate: already in force", ctrlHeightEngageReason(x).contains("already"));
+    }
+    check("hand-over thrust: 11.84 -> 11.8, 11.86 -> 11.9",
+          std::fabs(ctrlHandoverThrust(11.84, 40) - 11.8) < 1e-9 && std::fabs(ctrlHandoverThrust(11.86, 40) - 11.9) < 1e-9);
+    check("hand-over thrust: clamped to 0..hi, -0.2 -> 0, 41 -> 40",
+          ctrlHandoverThrust(-0.2, 40) == 0.0 && std::fabs(ctrlHandoverThrust(41.0, 40) - 40.0) < 1e-9);
+    check("hand-over thrust: NaN / inf / bad limit -> NaN",
+          std::isnan(ctrlHandoverThrust(qQNaN(), 40)) && std::isnan(ctrlHandoverThrust(qInf(), 40))
+          && std::isnan(ctrlHandoverThrust(5, qQNaN())));
+    check("nudge: 0.3 + 0.1 = 0.4 exactly (no float noise), 0.3 - 0.1 = 0.2",
+          ctrlNudgeTarget(double(0.3f), 0.1, -2, 3) == 0.4 && ctrlNudgeTarget(double(0.3f), -0.1, -2, 3) == 0.2);
+    check("nudge: held at the A2L limits",
+          ctrlNudgeTarget(2.95, 0.1, -2, 3) == 3.0 && ctrlNudgeTarget(-1.95, -0.1, -2, 3) == -2.0);
+    check("nudge: no read-back -> NaN", std::isnan(ctrlNudgeTarget(qQNaN(), 0.1, -2, 3)));
+    check("height error: down 5.2 vs target 5.0 = +0.2 (too low); climb rate = -velDown",
+          std::fabs(ctrlHeightError(5.2, 5.0) - 0.2) < 1e-9 && ctrlClimbRate(-0.3) == 0.3 && std::isnan(ctrlHeightError(qQNaN(), 1)));
+    check("status 16 -> height estimate invalid, thrust frozen; not a fault bit",
+          ctrlStatusText(16) == "height estimate invalid, thrust frozen"
+          && ctrlStatusText(17) == "driving, height estimate invalid, thrust frozen"
+          && ctrlTripReason(16).contains("no reason") && kCtrlStHeightInvalid == 16u);
+    check("status 32 -> unknown bit shown", ctrlStatusText(32).contains("0x20"));
+    check("ctrlIsChar covers the height words incl. CAL_ctrlHoverN",
+          ctrlIsChar("CAL_ctrlAltMode") && ctrlIsChar("CAL_ctrlAltSpM") && ctrlIsChar("CAL_ctrlAltKp")
+          && ctrlIsChar("CAL_ctrlAltKd") && ctrlIsChar("CAL_ctrlAltKi") && ctrlIsChar("CAL_ctrlHoverN"));
+    {
+        // the read windows still split cleanly with six more words (16 + 6 words = 88 B)
+        QVector<A2lChar> big = chars;
+        quint32 ba = 0x70030194;
+        for (const char *n : { "CAL_ctrlAltMode", "CAL_ctrlAltSpM", "CAL_ctrlAltKp", "CAL_ctrlAltKd", "CAL_ctrlAltKi", "CAL_ctrlHoverN" }) {
+            A2lChar c; c.name = n; c.addr = ba; c.type = QLatin1String(n) == QLatin1String("CAL_ctrlAltMode") ? A2lType::Uint32 : A2lType::Float32;
+            big.append(c); ba += 4;
+        }
+        const QVector<CtrlWindow> bw = ctrlReadWindows(big);
+        bool ok = bw.size() >= 2 && bw.size() <= 3;
+        int covered = 0;
+        for (const CtrlWindow &x : bw) { ok = ok && x.len <= kCtrlWindowMax; covered += x.len; }
+        check("ctrl windows with the height words: <= 3 windows, each <= 52 B, 88 B read", ok && covered == 88);
+    }
     return all;
 }
 

@@ -84,6 +84,20 @@ private:
     bool modeKnown() const;
     void noteModeChange(int newMode);
 
+    // ---- height hold (fw >= 1.19.38) ----
+    QString altUnavailableReason() const;   // empty = names present in the A2L
+    bool altModeKnown() const;
+    QString altEngageReason() const;
+    QString altByHandReason() const;
+    QString altSetpointReason() const;
+    void updateAlt();
+    void showAltStale();
+    void onAltHoldClicked();
+    void onAltByHandClicked();
+    void onAltSetpoint();
+    void onAltNudge(double delta);
+    void abortHandover(const QString &why);
+
     void onApply();
     void onLevel();
     void onHoldToggled(bool hold);
@@ -101,6 +115,13 @@ private:
     int m_idxAtt[3] = { -1, -1, -1 }, m_idxSp[3] = { -1, -1, -1 };
     int m_idxOm[3] = { -1, -1, -1 }, m_idxTau[3] = { -1, -1, -1 }, m_idxTauI[3] = { -1, -1, -1 };
     int m_idxCtrlRpm[4] = { -1, -1, -1, -1 }, m_idxRpm[4] = { -1, -1, -1, -1 }, m_idxRpmOk[4] = { -1, -1, -1, -1 };
+    int m_idxThrCmd = -1, m_idxAltSpDown = -1, m_idxPosDown = -1, m_idxVelDown = -1, m_idxVertOk = -1;
+    bool m_altModeOk = false, m_altSpOk = false;   // CAL_ctrlAltMode / CAL_ctrlAltSpM in the A2L
+    double m_altLo = -2.0, m_altHi = 3.0;          // A2L limits of CAL_ctrlAltSpM
+    // latest DAQ values of the height read-outs (NaN = not decoded in the newest sample)
+    double m_thrCmd = qQNaN(), m_posDown = qQNaN(), m_velDown = qQNaN();
+    int  m_vertOk = -1;
+    bool m_heightFrozen = false; // CtrlStatus bit 16
     bool m_modeOk = false;       // CAL_ctrlMode in the A2L
     bool m_spOk = false;         // CAL_ctrlAttSp_0..2 in the A2L
     bool m_thrOk = false;        // CAL_ctrlThrustN in the A2L
@@ -118,7 +139,16 @@ private:
     double m_spReq[3] = { 0, 0, -1 };
     double m_thrReq = qQNaN();
     QTimer m_modeTimer, m_spTimer, m_thrTimer;
-    QString m_notice;            // why the controller or a request is not in the state the operator asked for
+    // height hold: mode request (-1 none, 0 hand, 1 hold), setpoint request, and the
+    // two-step hand-over (thrust write confirmed first, then CAL_ctrlAltMode = 0)
+    int    m_altModeReq = -1;
+    double m_altSpReq = qQNaN();
+    bool   m_handover = false;
+    double m_handoverThr = qQNaN();
+    int    m_prevAltMode = -1;
+    bool   m_altSpDirty = false;
+    QTimer m_altModeTimer, m_altSpTimer;
+    QString m_notice;           // why the controller or a request is not in the state the operator asked for
 
     // ---- measurements ------------------------------------------------------
     bool m_connected = false;
@@ -147,7 +177,17 @@ private:
     QDoubleSpinBox *m_thrSpin = nullptr;
     QCheckBox *m_hold = nullptr;
     QLabel *m_inForce[3] = { nullptr, nullptr, nullptr };
-    QGroupBox *m_spBox = nullptr, *m_thrBox = nullptr;
+    QGroupBox *m_spBox = nullptr, *m_thrBox = nullptr, *m_altBox = nullptr;
+    // height group
+    QLabel *m_altBindLbl = nullptr, *m_altModeLbl = nullptr, *m_altReasonLbl = nullptr, *m_altHandLbl = nullptr,
+           *m_altSpInForce = nullptr, *m_altWarnLbl = nullptr,
+           *m_hErr = nullptr, *m_hVel = nullptr, *m_hThr = nullptr, *m_hHover = nullptr,
+           *m_hVertOk = nullptr, *m_hGains = nullptr;
+    QPushButton *m_altHoldBtn = nullptr, *m_altHandBtn = nullptr, *m_altSetBtn = nullptr,
+                *m_altUpBtn = nullptr, *m_altDownBtn = nullptr;
+    QDoubleSpinBox *m_altSpin = nullptr;
+    PlotWidget *m_altPlot = nullptr;
+    int m_altSerSp = -1, m_altSerAct = -1;
     AxisUi  m_axis[3];
     MotorUi m_mot[4];
 };
