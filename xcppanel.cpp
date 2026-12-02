@@ -1455,6 +1455,8 @@ void XcpPanel::onMeasurements(const XcpClient::Measurements &m)
     }
 
     m_lastDaqMs = rxMs;
+    if (m_ctrlView)
+        m_ctrlView->noteSample(m);     // every valid sample: the hand-over needs the newest CtrlThrustCmd
     if (show)
         showMeasurements(m);
     logMeasurements(m, show);
@@ -1650,15 +1652,16 @@ void XcpPanel::startLogging()
         return;
     }
     // The controller's own signals always ride along (the picker remembers an
-    // older choice that predates them): every Ctrl* measurement is in the file.
+    // older choice that predates them): every Ctrl* measurement plus the height signals (NavPosDown, NavVelDown,
+    // NavVerticalOk) are in the file, so the height error is reconstructible from any log.
     int ctrlAdded = 0;
     for (int i = 0; i < m_signalIdx.size(); ++i)
-        if (m_meas[m_signalIdx[i]].name.startsWith(QLatin1String("Ctrl")) && !sel.contains(i)) {
+        if (logAlwaysSignal(m_meas[m_signalIdx[i]].name) && !sel.contains(i)) {
             sel.append(i);
             ++ctrlAdded;
         }
     if (ctrlAdded > 0)
-        m_log->appendPlainText(QString("[Logging: %1 Ctrl* flight-controller signals added to the selection]").arg(ctrlAdded));
+        m_log->appendPlainText(QString("[Logging: %1 Ctrl* / height signals added to the selection]").arg(ctrlAdded));
     m_logSel = sel;
     autosaveConfig();
 
